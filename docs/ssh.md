@@ -84,3 +84,13 @@ Runs on SSH machines get a scope of their own where the machine allows it, with 
 - The scope keeps running when the kernel kills one of its processes, so the supervisor still records how the run ended (`OOMPolicy=continue`; systemd 253 and newer, older versions are tried without it).
 
 Without a scope no limit applies: the run's usage says `limits.enforced: false`, its `state.json` says `"scope": false`, and `compute-runner doctor` warns that runs on that machine are measured approximately and their limits are not enforced. `account add ssh NAME --no-scope` stops an account from using scopes.
+
+## Real-SSH tests
+
+`tests/test_real_ssh.py` runs the SSH side against real OpenSSH servers: a job and its outputs, a job through a [jump host](#jump-host), an upload cut off and resumed, two runs sharing one [environment](#environments), and a run whose supervisor is killed. They need a container engine the user can reach: Docker (the user in the `docker` group) or rootless Podman. Without one they skip and say why. They run with the rest of the suite, or alone:
+
+```bash
+pytest tests/test_real_ssh.py -rs          # only these; -m "not real_ssh" leaves them out
+```
+
+The first run builds the image `compute-runner-test-sshd:1` from `tests/containers/sshd/Dockerfile`, which needs network access and a few minutes; later runs reuse it (`docker image rm compute-runner-test-sshd:1` removes it). Each session starts two containers, the machine and a jump host, on a network of their own, publishes them on 127.0.0.1 only, logs in with a key made for the session, and removes containers and network at the end. Trusted host keys go to each test's own configuration folder, never to your `known_hosts`. The containers run no systemd user manager, so scopes and limits stay covered only by the local tests.

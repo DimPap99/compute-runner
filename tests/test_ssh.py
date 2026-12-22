@@ -1,14 +1,13 @@
 """SSH accounts: the adapter runs for real, with its commands and SFTP served by this machine.
 
 LocalSsh keeps everything the adapter does (uploads, the helper, detached supervisors, downloads)
-and only replaces the transport, so these tests need no SSH server. test_real_ssh_server runs the
-same flow over SSH when KGR_TEST_SSH names a machine.
+and only replaces the transport, so these tests need no SSH server. test_real_ssh.py runs the same
+flows against real OpenSSH servers in throwaway containers (D-14), where a container engine is usable.
 """
 
 import importlib.util
 import json
 import os
-import shlex
 import shutil
 import signal
 import stat
@@ -798,41 +797,6 @@ def test_gpus_count_a_machines_slots_without_a_time_limit(lab, monkeypatch):
     totals = result["totals"]
     assert totals["gpu"] == {"used": 0, "limit": 3, "free": 3}
     assert totals["gpu_quota_seconds"] == 100000 and totals["complete"]
-
-
-@pytest.mark.skipif(
-    not os.environ.get("KGR_TEST_SSH"), reason="set KGR_TEST_SSH=user@host:port and KGR_TEST_SSH_KEY"
-)
-def test_real_ssh_server(tmp_path, monkeypatch):
-    """The same flow over real SSH; the machine's host key must already be trusted."""
-    login, _, address = os.environ["KGR_TEST_SSH"].partition("@")
-    host, _, port = address.partition(":")
-    monkeypatch.setenv("KGR_CONFIG_DIR", os.environ.get("KGR_TEST_SSH_CONFIG_DIR", str(tmp_path / "config")))
-    settings = SshSettings(
-        host=host,
-        port=int(port or 22),
-        username=login,
-        key=Path(os.environ["KGR_TEST_SSH_KEY"]),
-        workdir=f".compute-runner-test-{os.getpid()}",
-    )
-    config = Config(
-        accounts=[Account(provider="ssh", user="real", ssh=settings)], state_dir=tmp_path / "state"
-    )
-    client = Client(config=config)
-    (tmp_path / "p").mkdir()
-    (tmp_path / "p/t.py").write_text(
-        "import os\nfrom pathlib import Path\nPath(os.environ['KGR_OUTPUT_DIR'], 'ok.txt').write_text('ok')\n"
-    )
-    job = client.submit(JobSpec(source=tmp_path / "p", entrypoint="t.py", internet=True))
-    try:
-        [job] = settle(client, job.id, seconds=120)
-        assert job.state == "succeeded" and (job.result_dir / "outputs/ok.txt").read_text() == "ok"
-    finally:
-        machine = client.provider("ssh:real")
-        # Removes only this test's own work directory.
-        assert settings.workdir.startswith(".compute-runner-test-")
-        folder = shlex.quote(machine.workdir)
-        machine._exec(f"chmod -R u+w {folder} && rm -rf {folder}")
 
 
 def test_doctor_warns_when_the_machine_has_fewer_gpus_than_its_slots(lab):

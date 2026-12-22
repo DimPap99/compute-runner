@@ -181,7 +181,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - Status gets slimmer: parameters shared across an experiment's jobs once per experiment, the redundant `outputs_ready` dropped, and the batch ID once per response. In the audit, parameters are 44% of a 100-job status response.
   - `SKILL.md` and `docs/agent.md` describe both doors.
 - Consequences: CLI responses change shape (`schema_version` 2 for status), and the skill moves with them.
-- Check: `test_d12_mcp_lists_the_agent_tools_with_their_annotations`, `test_d12_mcp_exposes_no_account_or_credential_operation`, `test_d12_status_lists_shared_params_once_per_experiment`.
+- Check: `test_d12_mcp_lists_the_agent_tools_with_their_annotations`, `test_d12_mcp_exposes_no_account_or_credential_operation` (tests/test_mcp.py, with the other `test_d12_*` tests there; they skip without the `mcp` extra), `test_d12_status_lists_shared_params_once_per_experiment` (tests/test_agent.py).
 
 ## D-13: Local storage and speed findings of the audit (2026-12-22)
 - Question: which of the audit's local findings to fix, and how.
@@ -222,7 +222,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 - Sources: own knowledge. C would need a hand-written shell and SFTP server, so it tests a fake rather than OpenSSH.
 - Chosen (recommended): B. On this machine `docker` is installed, but the user cannot reach its socket (checked 2026-12-22). Joining the `docker` group or installing rootless `podman` is the owner's decision; until then these tests skip, and say why. The requirements-environment test likewise skips when `ensurepip` is missing, as it is on this machine (audit).
 - Consequences: D-3's systemd assumption, D-11's resume and jump host, and D-10's lost-run handling get a real-OpenSSH test.
-- Check: the fixture runs `test_real_ssh_server` and `test_d11_a_job_reaches_its_machine_through_a_jump_host`.
+- Check: the fixture (tests/real_ssh.py) runs `test_real_ssh_server` and `test_d11_a_job_reaches_its_machine_through_a_jump_host`, with `test_d11_an_upload_cut_off_over_real_sftp_resumes`, `test_d11_runs_with_the_same_requirements_share_one_environment_on_a_real_machine` and `test_d10_a_run_whose_supervisor_is_killed_is_reported_lost` (tests/test_real_ssh.py). Not yet run: see phase 6 below.
 
 ## Small points decided in the session (2026-12-22)
 - Tests that prove a decision are named `test_d<n>_<what it proves>`, in the project's sentence style.
@@ -338,3 +338,31 @@ Facts checked on the build machine (Ubuntu, systemd 259, cgroup v2, the owner's 
 - **D-11, jump host.** A single hop through a direct-tcpip channel; both connections are made again when either drops. `--trust-new-host` trusts and prints both keys, the jump host's first, then the machine's, read through a login to the jump host. Exports carry `jump_host_keys`. Imports now read an export as a saved record, so settings a newer version added are dropped rather than refused. Tested with fakes; the real test belongs to D-14.
 - **D-11, cleanup.** An environment may go once last used before the cutoff while no job of this queue is active on its account. The machine refuses while a live supervisor names it.
 - **Known risk.** Two queues uploading the same bundle to one machine at once share one part file. A mixed result fails verification at unpack, as a definitive error that blocks the job until it is retried.
+
+## Changes made while building phase 5 (2026-12-22)
+- **Sources checked before building.**
+  - MCP specification, schema 2026-07-28, `ToolAnnotations`: four hints with their defaults (readOnlyHint false; destructiveHint true and idempotentHint false, both meaningful only when readOnlyHint is false; openWorldHint true). "All properties in ToolAnnotations are hints", and "Clients should never make tool use decisions based on ToolAnnotations received from untrusted servers."
+  - Claude Code's MCP documentation, "Require approval for a specific tool": a tool whose `tools/list` entry has `_meta["anthropic/requiresUserInteraction"]: true` prompts on every call, in every permission mode, and allow rules do not skip it. Registration: `claude mcp add --transport stdio NAME -- COMMAND`.
+  - The Python SDK is mcp 2.4, where FastMCP became `MCPServer`.
+- **D-12, the server.** `compute-runner mcp`, behind the optional `mcp` extra, serves 16 tools from one table. Each call uses a fresh AgentClient, so settings changed during a session apply. The agent's errors come back as error results whose text is the message alone (Berryman PDF p. 392). The submit and estimate workload is built by the CLI's own code (`workloads.workload_specs`).
+- **D-12, the hints.** Read tools are read-only; the ones that may ask a provider now (`logs`, `accounts`, `running`, `machines`, `cleanup_report`) are open-world. `submit`, `retry`, `continue_run` and `move` are additive and idempotent: a request key replays. `cancel` is destructive and idempotent.
+- **D-12, approval: a choice beyond the decision.** D-12 had the client ask before each action "unless the user allows it". Because hints are untrusted, `move` (it may copy a private dataset to another account) and `cancel` (it stops work) also carry `anthropic/requiresUserInteraction`, so Claude Code asks before every call even in bypass mode. SKILL.md already made both conditional on the user's approval, and Berryman PDF pp. 392–393 puts that sign-off in the application layer. A `-p` run cannot call them; the CLI still can. `submit`, `retry` and `continue_run` follow the client's normal rules.
+- **D-12, left out as tools.** `runtime`, `inputs` and `health` (D-12 does not list them; every answer carries `worker`), as well as accounts, credentials, service, init, resolve and deleting cleanup.
+- **D-12, status schema 2.**
+  - Parameters that every job of one workload name on a page shares are listed once under `experiments`; each job keeps what differs. This applies to two or more jobs, and values compare as JSON.
+  - `outputs_ready` is dropped; `downloads` says the same.
+  - A batch's ID appears once in a batch's response, and its jobs carry `batch_index`. Jobs outside any batch carry no batch key.
+  - `changes`, `overview` and `outputs` moved to version 2 with it.
+- **D-12, `agent machines`.** Each SSH account's last reading (D-8), or a live one: available memory; the allowed GPUs with `other_processes` and `ours`; and the measured profile. The profile takes the newest run's CPU model and Python, with the most cores and memory seen on that model, since a job's limits shrink what its run records.
+- **D-12, `agent logs --batch`.** The ends of a batch's logs, filterable by state and paged. One `max_bytes` covers the whole page and is split evenly among its jobs, so by default a page is no larger than one log (own reasoning; Berryman PDF p. 391). A page takes no live snapshot of a running job unless `refresh`, because a snapshot takes up to 20 s on Kaggle. It shows the copy an earlier read saved, with `cached_at`, or `log: null`.
+- **Not verified.** A real stdio session with Claude Code, and its treatment of the hints and `_meta`, rest on its documentation. `requirements.lock` lists no MCP packages, and regenerating it is the owner's call.
+
+## Changes made while building phase 6 (2026-12-22)
+- **D-14, built but not run.** No container engine is usable on the build machine: the user cannot reach Docker's socket, Podman is not installed, and there is no OpenSSH server. The five tests skip, and the skip names the remedy, which is the owner's decision. Every Docker flag was checked against the client's own `--help` output; their behaviour, the image build and the sshd options are unverified until the tests first run.
+- **D-14, the fixture.**
+  - It uses the first engine that answers `info` (Docker, then Podman) and builds and keeps the image `compute-runner-test-sshd:1` (python:3.12-slim with openssh-server, so environments really build).
+  - Each session gets a login key (ed25519, made with `cryptography`) and a network with two containers, `machine` and `jump`, published on 127.0.0.1 only. `machine` resolves only inside the network, so a connection to it must go through the jump host.
+  - Each test gets its own HOME, configuration and state folders, and trusts host keys through the product's `trust_host()`, never the owner's `known_hosts`.
+- **D-14, coverage.** A job and its outputs (measured from /proc), the jump host, an upload cut off and resumed over a real SFTP server, two runs sharing one environment, and a run whose supervisor is killed (lost). The containers run no systemd user manager, so D-3 and D-9 scopes stay covered only by the local tests.
+- **D-14, the opt-in test.** The `KGR_TEST_SSH` test is replaced by the fixture. The marker `real_ssh` selects or leaves out the new tests.
+- **The first run is a check that takes minutes.** It pulls the base image and installs packages over the network, so its parameters go to the owner before it runs.
