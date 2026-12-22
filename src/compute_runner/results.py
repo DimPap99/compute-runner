@@ -18,7 +18,7 @@ from .bundle import bundle_manifest
 from .history import UsageHistory
 from .models import Config, JobRecord, JobSpec
 from .paths import experiment_folder, run_number
-from .runtime import USAGE_FILE, USAGE_FOLDER, failure_cause, file_digest, safe_relative
+from .runtime import USAGE_FILE, USAGE_FOLDER, failure_cause, file_digest, safe_relative, verify_files
 from .security import redact_secrets
 from .store import atomic_json, atomic_write
 
@@ -48,6 +48,15 @@ def experiment_dir(spec: JobSpec, config: Config) -> Path:
 def outputs_dir(job: JobRecord) -> Path:
     """The local copy of what the workload wrote to KGR_OUTPUT_DIR."""
     return job.result_dir / "outputs" / ("outputs" if job.run is None else "")
+
+
+def derived_root(found: Path, records: dict) -> Path:
+    """The folder that a bundle made from the job outputs found (a job:ID[/PATH] input) holds its
+    files relative to, once every recorded file is there unchanged. Raises ValueError or OSError
+    when one is not (runtime.verify_files): then nothing could make the bundle again."""
+    root = found if found.is_dir() else found.parent
+    verify_files(root, records)
+    return root
 
 
 def source_copies(job, state_dir: Path):

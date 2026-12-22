@@ -480,10 +480,11 @@ class JobRecord(Model):
         return self.terminal and self.download_state in COLLECTED
 
     @property
-    def derived_digests(self) -> set[str]:
-        """Its input bundles made from other jobs' downloaded outputs (job: inputs), which can be remade."""
+    def derived_inputs(self) -> dict[str, str]:
+        """Its input bundles made from other jobs' downloaded outputs (job: inputs), which can be
+        remade from there while those outputs last: {digest: "ID[/PATH]"}."""
         return {
-            bundle["digest"]
+            bundle["digest"]: reference[1]
             for alias, bundle in self.snapshot["inputs"].items()
             if (reference := input_reference(self.spec.inputs.get(alias))) and reference[0] == "job"
         }

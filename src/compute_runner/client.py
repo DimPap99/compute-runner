@@ -12,8 +12,8 @@ from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapsho
 from .history import UsageHistory
 from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
-from .results import experiment_dir, outputs_dir, verified_checkpoint
-from .runtime import file_digest, json_digest, safe_relative, verify_files
+from .results import derived_root, experiment_dir, outputs_dir, verified_checkpoint
+from .runtime import file_digest, json_digest, safe_relative
 from .store import Store, load_config, try_lock
 from .worker import Worker, collect_outputs
 
@@ -370,7 +370,7 @@ class Client:
 
     def _check_saved(self, job):
         """Make sure the job's saved bundles are there to run it again, rebuilding released ones."""
-        derived = job.derived_digests
+        derived = job.derived_inputs
         for bundle in [job.snapshot["source"], *job.snapshot["inputs"].values()]:
             if bundle_payload(self.config.state_dir, bundle["digest"]).is_file():
                 continue
@@ -381,12 +381,11 @@ class Client:
     def _rebuild(self, job, digest):
         """Make a released bundle again from the job outputs it came from (see bundle.release_bundle)."""
         alias = next(alias for alias, bundle in job.snapshot["inputs"].items() if bundle["digest"] == digest)
-        reference = input_reference(job.spec.inputs[alias])[1]
+        reference = job.derived_inputs[digest]
         found = self._job_output(reference)
-        root = found if found.is_dir() else found.parent
         records = bundle_manifest(self.config.state_dir, digest)
         try:
-            verify_files(root, records)
+            root = derived_root(found, records)
         except (OSError, ValueError) as error:
             raise ValueError(
                 f"Input {alias} came from job:{reference}, whose files changed since; submit a new workload"

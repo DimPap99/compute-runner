@@ -210,7 +210,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - Fix `SKILL.md:117`.
 - Consequences: none on the interface.
 - Check: tests in `tests/`:
-  - bundles: `test_d13_an_unchanged_project_is_not_screened_or_zipped_again`, `test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt`, `test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused`, `test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry`, `test_d13_a_job_input_bundle_is_released_only_while_every_job_takes_it_as_a_job_input`;
+  - bundles: `test_d13_an_unchanged_project_is_not_screened_or_zipped_again`, `test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt`, `test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused`, `test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry`, `test_d13_a_job_input_bundle_is_released_only_while_every_job_takes_it_as_a_job_input`, `test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy`;
   - secret screen: `test_d13_the_combined_screen_detects_what_each_pattern_detects`, `test_d13_each_kind_matches_where_its_original_pattern_did`;
   - cleanup and Kaggle: `test_d13_cleanup_counts_a_hard_linked_archive_once`, `test_d13_the_dataset_link_is_removed_once_kaggle_accepts_it`, `test_d13_kaggle_bundle_readiness_is_checked_once_per_account`, `test_d13_a_kaggle_attempt_folder_holds_only_what_the_push_reads`;
   - worker, logs and store: `test_d13_an_idle_worker_cycle_writes_only_its_heartbeat`, `test_d13_a_cached_log_is_dropped_once_run_log_is_downloaded`, `test_d13_a_live_log_snapshot_is_reused_within_poll_seconds`, `test_d13_a_store_call_inside_another_joins_its_transaction`, `test_d13_an_error_inside_a_nested_store_call_undoes_only_its_own_changes`, `test_d13_a_write_inside_a_read_transaction_is_refused`, `test_d13_an_atomic_write_syncs_its_folder_after_the_rename`;
@@ -403,3 +403,15 @@ An independent review of the whole build (`a83f0a4..33a5cdf`) checked it against
   - `agent estimate WORKLOAD|JOB_ID` keeps its one argument, as D-7 decided.
   - Settings that exist for tests (`usage_intervals`, the environment's build steps) follow the existing `stop_grace_seconds` pattern.
   - The phase notes above keep the names of their time (`Placement.reach`, the `Store` readers).
+
+## Found after the merge: released archives that were the only copies (2026-12-22)
+- **What happened.**
+  - The first worker on the merged code ran the D-13 release pass for the first time; the old worker predated phase 1.
+  - It released 9,669,961,487 bytes in 28 archives of `job:` and `resume` bundles.
+  - For 3 of them, the run folders they came from had been deleted earlier, outside the runner: `laya-el-finetune` runs 016, 018 and 019, one checkpoint of about 3.86 GB plus `latest.json` each. Those archives were the last local copies, and they are gone.
+  - The other 25 archives' run folders hold their files at the recorded sizes (checked read-only after the pass; sizes only, not hashes).
+  - The jobs that used the 3 bundles had all succeeded. The source jobs' outputs may still be on Kaggle; downloading them again is the owner's decision.
+- **The flaw.** The rule assumed the run folder still held the files and did not check. Neither the D-13 tests nor the review covered a run folder deleted by hand.
+- **The fix.** An archive is released only when every run folder it came from still holds its files unchanged, by the check a rebuild makes (`results.derived_root`, used by `Client._rebuild` and `Retention._remakeable`). One that fails the check stays as the only copy, and the worker log counts it. `JobRecord.derived_inputs` maps each such bundle to its `job:` reference. Each candidate's files are hashed once before release; a missing or resized file fails before any hashing.
+- **Backup.** The queue as it was before the merge is at `~/.local/share/compute-runner/queue.schema6-before-0.7.sqlite3`. It holds no bundle archives.
+- Check: `test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy` (tests/test_results.py). It fails when the check is skipped (verified).

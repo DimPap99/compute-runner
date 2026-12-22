@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -385,6 +386,31 @@ def test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry(setu
     (outputs_dir(job) / "checkpoints/checkpoint-step-000000000010.pt").write_text("other weights")
     with pytest.raises(ValueError, match="whose files changed since"):
         client.retry(resumed.id)
+
+
+def test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy(setup):
+    client, backend, spec = setup
+    checkpoints(backend)
+    job = client.submit(spec)
+    client.worker().tick()
+    finish(client, backend, state="ERROR")
+    resumed = client.continue_run(job.id)
+    client.worker().tick()
+    finish(client, backend, state="ERROR")
+    digest = resumed.snapshot["inputs"]["resume"]["digest"]
+    payload = bundle_payload(client.config.state_dir, digest)
+    yesterday = time.time() - 2 * 86400
+    os.utime(payload, (yesterday, yesterday))
+    retention = client.worker().retention
+    # Its checkpoint was overwritten with other bytes of the same size: nothing could make it again.
+    checkpoint = outputs_dir(job) / "checkpoints/checkpoint-step-000000000010.pt"
+    checkpoint.write_bytes(b"x" * checkpoint.stat().st_size)
+    assert retention.release_rebuildable(time.time()) == 0 and payload.is_file()
+    # A person deleted the whole run folder.
+    shutil.rmtree(client.get(job.id).result_dir)
+    assert retention.release_rebuildable(time.time()) == 0 and payload.is_file()
+    retried = client.retry(resumed.id)
+    assert retried.snapshot["inputs"] == resumed.snapshot["inputs"]
 
 
 def test_d13_a_job_input_bundle_is_released_only_while_every_job_takes_it_as_a_job_input(setup):
