@@ -9,9 +9,8 @@ from typing import Annotated
 
 import typer
 
-from ..agent import ERRORS, AgentClient
+from ..agent import ERRORS, AgentClient, error_message
 from ..models import JobSpec
-from ..providers import short
 from .options import workload_options
 
 agent_app = typer.Typer(
@@ -31,8 +30,7 @@ def response(function):
         try:
             result = function(*args, **kwargs)
         except ERRORS as error:
-            detail = error.args[0] if isinstance(error, KeyError) and error.args else error  # no repr quotes
-            typer.echo(json.dumps({"schema_version": 1, "error": short(detail)}, ensure_ascii=False))
+            typer.echo(json.dumps({"schema_version": 1, "error": error_message(error)}, ensure_ascii=False))
             raise typer.Exit(1) from None
         typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
@@ -96,6 +94,18 @@ def running(
     return agent(ctx).running(resource, account=account)
 
 
+@agent_app.command("machines")
+@response
+def machines(
+    ctx: typer.Context,
+    live: Annotated[
+        bool, typer.Option("--live", help="Read each machine now instead of the worker's last reading")
+    ] = False,
+):
+    """Each SSH machine's available memory, GPUs (free memory, other processes) and recorded profile."""
+    return agent(ctx).machines(live=live)
+
+
 @agent_app.command("runtime")
 @response
 def runtime(ctx: typer.Context, job_id: str):
@@ -112,9 +122,32 @@ def inputs(ctx: typer.Context, job_id: str):
 
 @agent_app.command("logs")
 @response
-def logs(ctx: typer.Context, job_id: str, tail: int = 50, max_bytes: int = 8192, refresh: bool = False):
-    """Bounded log tail plus path to full cached logs; --refresh fetches a fresh remote snapshot."""
-    return agent(ctx).logs(job_id, tail=tail, max_bytes=max_bytes, refresh=refresh)
+def logs(
+    ctx: typer.Context,
+    job_id: Annotated[str | None, typer.Argument()] = None,
+    batch: Batch = None,
+    state: States = None,
+    tail: int = 50,
+    max_bytes: int = 8192,
+    refresh: bool = False,
+    limit: int = 20,
+    offset: int = 0,
+):
+    """Bounded log tail plus path to full cached logs; --refresh fetches a fresh remote snapshot.
+
+    --batch instead gives the ends of a batch's job logs (--state failed: its failures), a page of
+    --limit jobs sharing --max-bytes.
+    """
+    return agent(ctx).logs(
+        job_id,
+        batch_id=batch,
+        states=state,
+        tail=tail,
+        max_bytes=max_bytes,
+        refresh=refresh,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @agent_app.command("wait")

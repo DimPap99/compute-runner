@@ -15,7 +15,7 @@ import typer
 from ..agent import ERRORS
 from ..client import Client
 from ..providers import safe_message
-from . import accounts, cleanup, jobs, views
+from . import accounts, cleanup, jobs, mcp_serve, views
 from .agent import agent_app
 from .output import Output
 from .worker import service_app, worker_app
@@ -58,6 +58,7 @@ COMMANDS = {
     "quota": accounts.quota,
     "doctor": accounts.doctor,
     "cleanup": cleanup.cleanup,
+    "mcp": mcp_serve.mcp,
 }
 for name, command in COMMANDS.items():
     app.command(name)(command)

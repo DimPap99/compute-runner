@@ -583,6 +583,27 @@ class Store:
             ).fetchall()
         return dict(rows)
 
+    def machine_profiles(self) -> dict[str, dict]:
+        """Each account's machine as its runs recorded it: the newest profile's CPU model and Python,
+        with the most cores and memory any run on that CPU model could use, as machine_memory takes
+        them, since a job's limits shrink its view. Profiles of another CPU model are of a machine
+        the account no longer reaches (own reasoning)."""
+        with self.connection() as db:
+            rows = db.execute("SELECT account,profile FROM machines ORDER BY last_seen,id").fetchall()
+        profiles = {}
+        for account, text in rows:
+            profiles.setdefault(account, []).append(json.loads(text))
+        found = {}
+        for account, seen in profiles.items():
+            newest = seen[-1]
+            same = [profile for profile in seen if profile.get("cpu_model") == newest.get("cpu_model")]
+            largest = {
+                key: max((profile[key] for profile in same if profile.get(key) is not None), default=None)
+                for key in ("cores", "memory_bytes")
+            }
+            found[account] = largest | {key: newest.get(key) for key in ("cpu_model", "python")}
+        return found
+
     # Readers for estimates (see estimates.py); each is one query.
 
     def history(self, name: str, pool: str) -> list[dict]:

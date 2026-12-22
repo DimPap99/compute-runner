@@ -2,19 +2,31 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
 import pytest
+from test_admission import Machine
 from typer.testing import CliRunner
 
-from compute_runner import AgentClient, Client, JobSpec
+from compute_runner import Account, AgentClient, Client, Config, JobSpec
 from compute_runner.cli import app
+from compute_runner.models import Attempt, JobRecord, SshSettings
 from compute_runner.providers import RemoteError
 from compute_runner.store import Store
+from compute_runner.worker import Discovery, DiscoveryFile
 
-from conftest import due
+from conftest import FakeProvider, due
+
+GIB = 2**30
+# Lines in each fake run log: more than any tail the log tests ask for.
+LOG_LINES = 100
+# Bytes a batch's log response may hold in all: well under one log, so every tail is cut.
+BATCH_LOG_BYTES = 600
+# How old the worker's saved reading of the machines is, in seconds: any age.
+READING_AGE = 60
 
 
 @pytest.mark.parametrize("shape,enabled", [("NvidiaTeslaT4", True), ("", False)])
@@ -54,7 +66,7 @@ def test_request_replay_survives_restart_missing_source_and_completion(setup):
     replay = restarted.submit([spec, spec], request_key="experiment-v1")
     assert replay["batch_id"] == first["batch_id"] and replay["replayed"]
     assert replay["counts"] == {"succeeded": 2}
-    assert all(j["outputs_ready"] for j in replay["jobs"])
+    assert all(j["downloads"] == "complete" for j in replay["jobs"])
     assert len(client.list()) == 2
     client.worker().tick()
     assert len(backend.pushes) == 2
@@ -235,7 +247,8 @@ def test_old_queue_migrates_and_legacy_events_are_visible(setup):
     migrated = Store(client.config.state_dir)
     assert migrated.get(job.id).snapshot == job.snapshot
     summary = Client(config=client.config).agent().changes()["jobs"][0]
-    assert summary["id"] == job.id and summary["batch_id"] is None
+    # A job from before batches is in none, so its summary names none (D-12).
+    assert summary["id"] == job.id and "batch_id" not in summary and "batch_index" not in summary
     with migrated.connection() as db:
         assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "7"
 
@@ -334,6 +347,9 @@ def test_d13_a_live_log_snapshot_is_reused_within_poll_seconds(setup):
         ("changes", {"limit": 0}),
         ("logs", {"job_id": "abc", "tail": 501}),
         ("logs", {"job_id": "abc", "max_bytes": 65537}),
+        ("logs", {}),
+        ("logs", {"job_id": "abc", "batch_id": "b"}),
+        ("logs", {"batch_id": "b", "limit": 101}),
     ],
 )
 def test_agent_bounds_fail_before_remote_access(setup, method, kwargs):
@@ -483,3 +499,187 @@ def test_a_single_retry_key_from_before_bulk_retries_still_replays(setup):
     assert client.retry_jobs([job.id], request_key="retry-once").id == first.id
     with pytest.raises(ValueError, match="different request"):
         client.retry_jobs([job.id, job.id], request_key="retry-once")
+
+
+# Status schema 2, machines and batch logs (D-12) ------------------------------------------------
+
+
+def test_d12_status_lists_shared_params_once_per_experiment(setup):
+    client, _, spec = setup
+
+    def job(name, **params):
+        return spec.model_copy(update={"name": name, "params": params})
+
+    sweep = [job("train", lr=0.1, amp=True, seed=seed) for seed in range(3)]
+    # true and 1 differ as options (--amp alone, or --amp 1), so eval shares only its split.
+    evals = [job("eval", amp=True, split="val"), job("eval", amp=1, split="val")]
+    batch = client.submit_batch([*sweep, *evals, job("plot", dpi=300)])
+    page = client.agent().status(batch_id=batch.id)
+    assert page["schema_version"] == 2
+    assert page["experiments"] == {
+        "train": {"params": {"lr": 0.1, "amp": True}},
+        "eval": {"params": {"split": "val"}},
+    }
+    # Each job keeps what differs; a lone job (plot) keeps all its own.
+    own = [{"seed": 0}, {"seed": 1}, {"seed": 2}, {"amp": True}, {"amp": 1}, {"dpi": 300}]
+    assert json.dumps([item.get("params") for item in page["jobs"]]) == json.dumps(own)
+    for item, original in zip(page["jobs"], batch.jobs, strict=True):
+        shared = page["experiments"].get(item["name"], {"params": {}})["params"]
+        assert json.dumps(shared | item.get("params", {}), sort_keys=True) == json.dumps(
+            original.spec.params, sort_keys=True
+        )
+        assert "outputs_ready" not in item
+
+
+def test_d12_a_batch_is_named_once_per_response_and_its_jobs_by_position(setup):
+    client, _, spec = setup
+    first, second = client.submit_batch([spec] * 2), client.submit_batch([spec])
+    agent = client.agent()
+    page = agent.status(batch_id=first.id)
+    assert page["batch_id"] == first.id
+    assert [(item.get("batch_id"), item["batch_index"]) for item in page["jobs"]] == [(None, 0), (None, 1)]
+    # Jobs of several batches each name theirs, and the response none.
+    mixed = agent.status([first.jobs[1].id, second.jobs[0].id])
+    assert "batch_id" not in mixed
+    pairs = {(item["batch_id"], item["batch_index"]) for item in mixed["jobs"]}
+    assert pairs == {(first.id, 1), (second.id, 0)}
+    changed = agent.changes(batch_id=second.id)
+    assert changed["batch_id"] == second.id and "batch_id" not in changed["jobs"][0]
+
+
+def measured(store, account, machine):
+    """Record a run on account whose usage carries machine as its profile."""
+    finished = JobRecord(
+        id=uuid.uuid4().hex,
+        spec=JobSpec(source=Path("/work/train.py"), name="train"),
+        snapshot={"source": {"digest": "earlier", "bytes": 1}, "inputs": {}, "single_file": True},
+        account=account,
+        result_dir=Path("/results"),
+        state="succeeded",
+        attempts=[Attempt(number=1, account=account, ref="run")],
+    )
+    store.record_usage(finished, 1, {"final": True, "phases": {"workload": 1.0}, "machine": machine})
+
+
+def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+    ssh = [
+        Account(provider="ssh", user=name, gpu_limit=2, ssh=SshSettings(host=name, username="me"))
+        for name in ("lab", "down", "new")
+    ]
+    config = Config(accounts=[Account(user="tester"), *ssh], state_dir=tmp_path / "state", poll_seconds=1)
+    lab, down, new = Machine(config.state_dir), FakeProvider(config.state_dir), Machine(config.state_dir)
+    down.discovery_error = RemoteError("Cannot reach down.example")
+    providers = {
+        "kaggle:tester": FakeProvider(config.state_dir),
+        "ssh:lab": lab,
+        "ssh:down": down,
+        "ssh:new": new,
+    }
+    client = Client(config=config, providers=providers)
+    gpus = [
+        dict(index=0, name="A100", memory_total=40 * GIB, memory_free=GIB, foreign=1, ours=False),
+        dict(index=1, name="A100", memory_total=40 * GIB, memory_free=30 * GIB, foreign=None, ours=True),
+    ]
+    checked = time.time() - READING_AGE
+    DiscoveryFile(config.state_dir).save(
+        {
+            "ssh:lab": Discovery(checked_at=checked, memory_available=12 * GIB, gpus=gpus),
+            "ssh:down": Discovery(checked_at=checked, error="Cannot reach down.example"),
+        }
+    )
+    # The machine itself, then a run's view that a job's limits shrank, on the same CPU.
+    machine = dict(cpu_model="Xeon", cores=32, memory_bytes=64 * GIB, python="3.11.4")
+    measured(client.store, "ssh:lab", machine)
+    measured(client.store, "ssh:lab", machine | dict(cores=4.0, memory_bytes=8 * GIB, python="3.12.3"))
+    found = client.agent().machines()
+    assert [entry["account"] for entry in found["machines"]] == ["ssh:lab", "ssh:down", "ssh:new"]
+    first, failed, unread = found["machines"]
+    assert READING_AGE <= first.pop("checked_age_seconds") <= READING_AGE + 1
+    assert first == {
+        "account": "ssh:lab",
+        "memory_available": 12 * GIB,
+        "gpus": [
+            dict(index=0, name="A100", memory_free=GIB, memory_total=40 * GIB, other_processes=1, ours=False),
+            dict(
+                index=1,
+                name="A100",
+                memory_free=30 * GIB,
+                memory_total=40 * GIB,
+                other_processes=None,
+                ours=True,
+            ),
+        ],
+        "profile": dict(cores=32, memory_bytes=64 * GIB, cpu_model="Xeon", python="3.12.3"),
+    }
+    assert failed["error"] == "Cannot reach down.example" and failed["profile"] is None
+    assert unread == dict(
+        account="ssh:new", checked_age_seconds=None, memory_available=None, gpus=[], profile=None
+    )
+    # Live, each machine is read now; Kaggle accounts are not asked.
+    lab.memory_available = 2 * GIB
+    live = client.agent().machines(live=True)["machines"]
+    assert live[0]["memory_available"] == 2 * GIB and live[0]["checked_age_seconds"] == 0
+    assert live[1]["error"] == "Cannot reach down.example"
+    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    result = CliRunner().invoke(app, ["agent", "machines"])
+    assert result.exit_code == 0 and json.loads(result.stdout)["machines"][0]["account"] == "ssh:lab"
+
+
+def test_agent_logs_of_a_batch_are_short_tails_bounded_in_total(setup, monkeypatch):
+    client, backend, spec = setup
+    fetched = []
+
+    def logs(ref, follow=False):
+        fetched.append(ref)
+        yield "".join(f"{ref} line {i}\n" for i in range(LOG_LINES))
+
+    backend.logs = logs
+    batch = client.submit_batch([spec] * 3)
+    done, failed, waiting = batch.jobs
+    client.config.accounts[0].cpu_limit = 2  # The third job is never launched.
+    client.worker().tick()
+    backend.remote[client.get(done.id).remote_ref]["state"] = "COMPLETE"
+    backend.remote[client.get(failed.id).remote_ref] = dict(state="ERROR", error="Traceback")
+    for job in (done, failed):
+        due(client, job.id)
+    client.config.accounts[0].cpu_limit = 0
+    client.worker().tick()
+    downloaded = len(fetched)  # The downloads saved each run.log; reading it again needs no provider.
+    agent = client.agent()
+    found = agent.logs(batch_id=batch.id, max_bytes=BATCH_LOG_BYTES)
+    assert found["batch_id"] == batch.id and "next_offset" not in found and len(fetched) == downloaded
+    assert [(entry["id"], entry["state"]) for entry in found["jobs"]] == [
+        (done.id, "succeeded"),
+        (failed.id, "failed"),
+        (waiting.id, "queued"),
+    ]
+    for entry in found["jobs"][:2]:
+        assert entry["log"].endswith(f"line {LOG_LINES - 1}\n")
+        assert len(entry["log"].encode()) <= BATCH_LOG_BYTES // 3
+    assert found["jobs"][2] == dict(id=waiting.id, name=waiting.spec.name, state="queued", log=None)
+    page = agent.logs(batch_id=batch.id, limit=2)
+    assert len(page["jobs"]) == 2 and page["next_offset"] == 2
+    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    failures = ["agent", "logs", "--batch", batch.id, "--state", "failed", "--tail", "2"]
+    [entry] = json.loads(CliRunner().invoke(app, failures).stdout)["jobs"]
+    ref = client.get(failed.id).remote_ref
+    assert entry["id"] == failed.id
+    assert entry["log"] == f"{ref} line {LOG_LINES - 2}\n{ref} line {LOG_LINES - 1}\n"
+
+
+def test_agent_logs_of_a_batch_take_no_live_snapshot_of_a_running_job_unless_refreshed(setup):
+    """A snapshot can take 20 s on Kaggle, so a page of running jobs reads only saved copies."""
+    client, backend, spec = setup
+    backend.live_text = "progress\n"
+    batch = client.submit_batch([spec])
+    client.worker().tick()
+    [job] = batch.jobs
+    agent = client.agent()
+    [entry] = agent.logs(batch_id=batch.id)["jobs"]
+    assert entry["log"] is None and backend.live_calls == 0
+    agent.logs(job.id)  # A single job's read takes the snapshot, and saves its copy.
+    [entry] = agent.logs(batch_id=batch.id)["jobs"]
+    assert entry["log"] == "progress\n" and "cached_at" in entry and backend.live_calls == 1
+    agent.logs(batch_id=batch.id, refresh=True)
+    assert backend.live_calls == 2

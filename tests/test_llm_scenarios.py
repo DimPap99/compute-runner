@@ -109,7 +109,7 @@ def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
     finish(client, backend)
     waited = command("wait", "--batch", batch_id, "--timeout", 5)
     assert waited["settled"] and waited["counts"] == {"succeeded": 3}
-    assert all(j["outputs_ready"] for j in waited["jobs"])
+    assert all(j["downloads"] == "complete" for j in waited["jobs"])
     changed = command("changes", "--batch", batch_id, "--after", cursor)
     assert {j["state"] for j in changed["jobs"]} == {"succeeded"}
 
@@ -117,7 +117,8 @@ def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
     run_dir = Path(batch["jobs"][1]["run_dir"])
     assert run_dir.parent == workload.parent / "project/results/train" and run_dir.name.startswith("001_")
     outputs = command("outputs", train_id[:10])
-    assert outputs["outputs_ready"] and outputs["files"] == [{"path": "outputs/result.json", "bytes": 12}]
+    assert outputs["downloads"] == "complete"
+    assert outputs["files"] == [{"path": "outputs/result.json", "bytes": 12}]
     assert json.loads((run_dir / "outputs/result.json").read_text()) == {"ok": True}
     assert outputs["root"] == str(run_dir) and outputs["log_path"] == str(run_dir / "run.log")
     record = json.loads(Path(outputs["record_path"]).read_text())
@@ -145,7 +146,7 @@ def test_failed_run_is_diagnosable_and_retry_is_explicit_and_idempotent(setup):
     status = agent.wait([job_id], timeout=5)
     job = status["jobs"][0]
     assert status["settled"] and job["state"] == "failed" and "ZeroDivisionError" in job["error"]
-    assert job["outputs_ready"]  # Logs and partial outputs of failed runs are still collected.
+    assert job["downloads"] == "complete"  # Logs and partial outputs of failed runs are still collected.
     client.worker().tick()
     assert len(backend.pushes) == 1  # Failures are never rerun automatically.
 
@@ -212,7 +213,7 @@ def test_outputs_pagination_and_pending_downloads(setup):
     agent = client.agent()
     job_id = agent.submit([spec], request_key="many")["jobs"][0]["id"]
     pending = agent.outputs(job_id)
-    assert pending["total"] == 0 and pending["downloads"] == "pending" and not pending["outputs_ready"]
+    assert pending["total"] == 0 and pending["downloads"] == "pending"
     client.worker().tick()
     finish(client, backend)
     first = agent.outputs(job_id, limit=2)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 
@@ -19,6 +20,11 @@ from .worker.placement import Slots, accepts, clock
 ERRORS = (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, yaml.YAMLError)
 
 
+def error_message(error) -> str:
+    """One of ERRORS as callers see it: its message, shortened, without the quotes a KeyError's adds."""
+    return short(error.args[0] if isinstance(error, KeyError) and error.args else error)
+
+
 def summary(job, estimate=None):
     """A job's compact summary; estimate is expected()'s, when the response has one."""
     value = dict(
@@ -28,8 +34,8 @@ def summary(job, estimate=None):
         account=job.account,
         resource=short(job.spec.accelerator, 100) or job.pool,
         internet=job.spec.internet,
+        # complete when its outputs are saved (D-12 dropped outputs_ready, which said the same).
         downloads=job.download_state,
-        outputs_ready=job.download_state == "complete",
         # Fixed at submission; the worker fills it.
         run_dir=str(job.result_dir),
     )
@@ -49,6 +55,36 @@ def summary(job, estimate=None):
         if item not in (None, "", {}):
             value[key] = item
     return value
+
+
+def shared_params(summaries: list[dict]) -> dict:
+    """Parameters that every job of an experiment (one workload name) in summaries shares, listed once
+    per experiment and taken out of those jobs' summaries, which keep the ones that differ (D-12; in
+    the audit, parameters were 44% of a 100-job status response). A job's parameters are its
+    experiment's, updated with its own. Only experiments with two jobs or more here are listed, since
+    one job's would save nothing. Values compare as JSON, so true and 1 differ, as they do as options.
+    """
+    groups = {}
+    for item in summaries:
+        groups.setdefault(item["name"], []).append(item)
+    experiments = {}
+    for name, group in groups.items():
+        params = [item.get("params", {}) for item in group]
+        same = {key: json.dumps(value, sort_keys=True) for key, value in params[0].items()}
+        for other in params[1:]:
+            same = {
+                key: text
+                for key, text in same.items()
+                if key in other and json.dumps(other[key], sort_keys=True) == text
+            }
+        if len(group) < 2 or not same:
+            continue
+        experiments[name] = {"params": {key: params[0][key] for key in same}}
+        for item, own in zip(group, params, strict=True):
+            item.pop("params")
+            if rest := {key: value for key, value in own.items() if key not in same}:
+                item["params"] = rest
+    return experiments
 
 
 def expected(job, estimator, now) -> dict | None:
@@ -126,17 +162,33 @@ class AgentClient:
             client = Client()
         self.client = client
 
-    def _jobs(self, jobs):
+    def _jobs(self, jobs, *, batch_id=None) -> dict:
+        """The jobs' summaries and the parameters their experiments share (see shared_params):
+        {"experiments" (when any), "jobs"}.
+
+        In a batch's selection (batch_id), the response names the batch once and its jobs carry only
+        their place in it; otherwise a job in a batch carries both, and one in none neither (D-12).
+        """
         batches = self.client.store.batch_positions([job.id for job in jobs])
         estimator, now = Estimator(self.client.store, self.client.config), time.time()
-        return [
-            summary(job, expected(job, estimator, now)) | self._batch_fields(batches.get(job.id))
+        summaries = [
+            summary(job, expected(job, estimator, now)) | self._batch_fields(batches.get(job.id), batch_id)
             for job in jobs
         ]
+        experiments = shared_params(summaries)
+        return ({"experiments": experiments} if experiments else {}) | {"jobs": summaries}
 
     @staticmethod
-    def _batch_fields(found):
-        return {"batch_id": None} if found is None else {"batch_id": found[0], "batch_index": found[1]}
+    def _batch_fields(found, selected) -> dict:
+        if found is None:
+            return {}
+        batch, index = found
+        return {"batch_index": index} if batch == selected else {"batch_id": batch, "batch_index": index}
+
+    @staticmethod
+    def _batch(batch_id) -> dict:
+        """A batch selection's ID, once per response; nothing for other selections (D-12)."""
+        return {} if batch_id is None else {"batch_id": batch_id}
 
     def _job_ids(self, job_ids):
         if job_ids is None:
@@ -188,7 +240,7 @@ class AgentClient:
 
         A batch lists in submission order; other selections list the newest jobs first, so a new
         conversation sees current work on the first page. account and resource ("cpu" or "gpu")
-        narrow any selection.
+        narrow any selection. Schema 2 (D-12): see _jobs for experiments and batch fields.
         """
         _page_bounds(limit, offset)
         counts, jobs = self.client.store.page(
@@ -203,11 +255,11 @@ class AgentClient:
         )
         total = sum(counts.values())
         return dict(
-            schema_version=1,
-            batch_id=batch_id,
+            schema_version=2,
+            **self._batch(batch_id),
             total=total,
             counts=counts,
-            jobs=self._jobs(jobs),
+            **self._jobs(jobs, batch_id=batch_id),
             next_offset=offset + len(jobs) if offset + len(jobs) < total else None,
             worker=self.health(),
         )
@@ -252,6 +304,18 @@ class AgentClient:
             worker=self.health(),
         )
 
+    def machines(self, *, live=False):
+        """Each SSH machine as the worker last read it (D-8), or as read now when live: the memory
+        available to new work, the GPUs its jobs may use and the profile its runs recorded (see
+        CapacityView.machine_row). Kaggle accounts are left out: they report no machine."""
+        view = CapacityView(self.client, live=live, provider="ssh")
+        profiles = self.client.store.machine_profiles()
+        return dict(
+            schema_version=1,
+            machines=[view.machine_row(account.id, profiles.get(account.id)) for account in view.accounts],
+            worker=self.health(),
+        )
+
     def overview(self, *, limit=10):
         """The whole picture in one local call: the worker, jobs by state and account, each account's
         slots and GPU time, what holds the slots, and up to limit jobs waiting on someone.
@@ -267,13 +331,13 @@ class AgentClient:
             for state, count in states.items():
                 counts[state] = counts.get(state, 0) + count
         return dict(
-            schema_version=1,
+            schema_version=2,
             worker=self.health(),
             jobs=dict(total=sum(counts.values()), counts=counts),
             accounts=[row | {"jobs": by_account.get(row["id"], {})} for row in rows],
             totals=view.totals(rows),
             running=dict(total=len(runs), counts=view.counts(runs)),
-            attention=dict(total=waiting, jobs=self._jobs(jobs)),
+            attention=dict(total=waiting, **self._jobs(jobs)),
         )
 
     def cleanup(
@@ -451,23 +515,78 @@ class AgentClient:
             raise ValueError("after must be a nonnegative event cursor")
         cursor, more, jobs = self.client.store.changes(after=after, batch_id=batch_id, limit=limit)
         return dict(
-            schema_version=1,
-            batch_id=batch_id,
+            schema_version=2,
+            **self._batch(batch_id),
             cursor=cursor,
             has_more=more,
-            jobs=self._jobs(jobs),
+            **self._jobs(jobs, batch_id=batch_id),
             worker=self.health(),
         )
 
-    def logs(self, job_id, *, tail=50, max_bytes=8192, refresh=False):
-        """At most tail lines and max_bytes UTF-8 bytes of a job's log, cached privately (see LogCache)."""
+    def logs(
+        self,
+        job_id=None,
+        *,
+        batch_id=None,
+        states=None,
+        tail=50,
+        max_bytes=8192,
+        refresh=False,
+        limit=20,
+        offset=0,
+    ):
+        """At most tail lines and max_bytes UTF-8 bytes of a job's log, cached privately (see LogCache).
+
+        With batch_id instead, the ends of its jobs' logs (those in states, when given), limit jobs a
+        page in batch order: max_bytes bounds the whole response and is shared evenly by the page's
+        jobs, each also at most tail lines. So by default a page of 20 jobs is no larger than one
+        default log, and each job shows its last ~400 bytes, where a failure usually says what went
+        wrong (own reasoning; Berryman PDF p. 391: no just-in-case content). A page takes no live
+        snapshot of a running job unless refresh: one takes up to 20 seconds on Kaggle, so a page of
+        running jobs could take minutes. A running job shows the copy an earlier read saved, with
+        cached_at, or log null until logs JOB_ID or refresh reads it; finished jobs read as for one job.
+        """
         if type(tail) is not int or not 1 <= tail <= 500:
             raise ValueError("tail must be an integer between 1 and 500")
         if type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
             raise ValueError("max_bytes must be an integer between 1 and 65536")
-        job_id = self.client.store.resolve_id(job_id)
-        found = LogCache(self.client).tail(job_id, lines=tail, max_bytes=max_bytes, refresh=refresh)
-        return dict(schema_version=1, **found)
+        self._one_selection(job_id, batch_id)
+        cache = LogCache(self.client)
+        if batch_id is None:
+            found = cache.tail(
+                self.client.store.resolve_id(job_id), lines=tail, max_bytes=max_bytes, refresh=refresh
+            )
+            return dict(schema_version=1, **found)
+        _page_bounds(limit, offset)
+        counts, jobs = self.client.store.page(
+            batch_id=batch_id, states=checked_states(states), limit=limit, offset=offset
+        )
+        share = max(1, max_bytes // max(1, len(jobs)))
+        value = dict(
+            schema_version=1,
+            batch_id=batch_id,
+            jobs=[self._short_log(cache, job, lines=tail, max_bytes=share, refresh=refresh) for job in jobs],
+        )
+        if offset + len(jobs) < sum(counts.values()):
+            value["next_offset"] = offset + len(jobs)
+        return value
+
+    @staticmethod
+    def _short_log(cache, job, *, refresh, **bounds) -> dict:
+        """A job's identity and the end of its log: None before it was ever launched or while no copy
+        exists (see logs), and an error instead when its log cannot be read now."""
+        value = dict(id=job.id, name=short(job.spec.name, 100), state=job.state, log=None)
+        if job.attempts:
+            try:
+                found = cache.tail(job.id, refresh=refresh, snapshot=refresh, **bounds)
+            except ERRORS as error:
+                value["error"] = error_message(error)
+            else:
+                if found is not None:
+                    value["log"] = found["text"]
+                    if found["live"]:
+                        value["cached_at"] = round(found["cached_at"])
+        return value
 
     def wait(self, job_ids=None, *, batch_id=None, timeout=300, downloads=True, limit=20):
         """Block until every selected job settles or timeout seconds pass; a timeout is not an error.
@@ -498,11 +617,10 @@ class AgentClient:
         page = files[offset : offset + limit]
         log = job.result_dir / RUN_LOG
         value = dict(
-            schema_version=1,
+            schema_version=2,
             id=job.id,
             state=job.state,
             downloads=job.download_state,
-            outputs_ready=job.download_state == "complete",
             root=str(root),
             total=len(files),
             files=[{"path": name, "bytes": size} for name, size in page],

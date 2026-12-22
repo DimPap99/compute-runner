@@ -11,7 +11,8 @@ dependencies = ["kaggle==2.2.4", "kagglesdk==0.1.37", "pydantic>=2,<3", "typer>=
 
 [project.optional-dependencies]
 ssh = ["paramiko>=3.4,<5"]
-dev = ["pytest>=8,<10", "ruff>=0.6,<1", "paramiko>=3.4,<5"]
+mcp = ["mcp>=2.4,<3"]
+dev = ["pytest>=8,<10", "ruff>=0.6,<1", "paramiko>=3.4,<5", "mcp>=2.4,<3"]
 
 [project.scripts]
 compute-runner = "compute_runner.cli:main"
@@ -22,6 +23,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real_ssh: needs a container engine for OpenSSH servers (tests/real_ssh.py); skips without one"]
 
 [tool.ruff]
 line-length = 110

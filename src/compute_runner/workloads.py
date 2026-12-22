@@ -51,7 +51,10 @@ def param_value(text: str):
 
 
 def parse_params(items) -> dict:
-    """NAME=VALUE options; see param_value for how values are read."""
+    """NAME=VALUE options (see param_value for how values are read), or a mapping of values typed
+    already, as the MCP tools take them (JSON)."""
+    if isinstance(items, dict):
+        return dict(items)
     result = {}
     for item in items or []:
         name, separator, text = item.partition("=")

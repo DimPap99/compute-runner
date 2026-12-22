@@ -412,7 +412,7 @@ class Client:
             raise ValueError(f"Continue a run after it stops; this one is {job.state}")
         if job.download_state != "complete":
             raise ValueError(
-                f"Its outputs are not downloaded yet ({job.download_state}); wait for outputs_ready"
+                f"Its outputs are not downloaded yet ({job.download_state}); wait until downloads is complete"
             )
         folder = outputs_dir(job) / "checkpoints"
         checkpoint = verified_checkpoint(folder)

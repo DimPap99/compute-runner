@@ -214,7 +214,7 @@ Results go to run folders outside the state directory; see [Results](results.md)
 
 Output filters match remote relative paths such as `outputs/*.json`. Logs are collected independently of those filters. Files the provider no longer has after a failure or timeout cannot be recovered.
 
-Execution and download states are separate. `succeeded` means the provider reported completion. `download_state=complete`, exposed as `outputs_ready: true` by the agent interface, means output collection completed. Downloads can be pending or failed after a successful computation.
+Execution and download states are separate. `succeeded` means the provider reported completion. `download_state=complete`, shown as `downloads: complete` by the agent interface, means output collection completed. Downloads can be pending or failed after a successful computation.
 
 Nothing removes notebooks, datasets, SSH run folders or results automatically, nor snapshots, logs or job records unless [retention](#retention) is on; `compute-runner cleanup` reports what may go and deletes it on request (see [Cleanup](#cleanup)). Stop the worker before backing up or moving the complete state directory.
 

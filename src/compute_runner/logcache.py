@@ -46,11 +46,20 @@ class LogCache:
     def path(self, job_id: str) -> Path:
         return copy_path(self.client.config.state_dir, job_id)
 
-    def tail(self, job_id: str, *, lines: int, max_bytes: int, refresh: bool = False) -> dict:
-        """At most lines lines and max_bytes UTF-8 bytes from the end of a job's log, and the copy's facts."""
+    def tail(
+        self, job_id: str, *, lines: int, max_bytes: int, refresh: bool = False, snapshot: bool = True
+    ) -> dict | None:
+        """At most lines lines and max_bytes UTF-8 bytes from the end of a job's log, and the copy's facts.
+
+        snapshot=False takes no live snapshot of an unfinished job: its copy serves however old it is
+        (cached_at says when it was saved), and None means it has none.
+        """
         job = self.client.get(job_id)
         live = job.remote_ref is not None and not job.terminal
-        path, fetched = self._source(job, refresh=refresh, live=live)
+        source = self._source(job, refresh=refresh, live=live, fetch=snapshot or not live)
+        if source is None:
+            return None
+        path, fetched = source
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
             stream.seek(max(0, stat.st_size - max_bytes))
@@ -68,11 +77,14 @@ class LogCache:
             live=live,
         )
 
-    def _source(self, job: JobRecord, *, refresh: bool, live: bool) -> tuple[Path, bool]:
-        """The file to read, and whether it was fetched from the provider now."""
+    def _source(self, job: JobRecord, *, refresh: bool, live: bool, fetch: bool) -> tuple[Path, bool] | None:
+        """The file to read, and whether it was fetched from the provider now; None when it may not be
+        fetched and no copy exists."""
         if not refresh and (downloaded := downloaded_log(self.client.config.state_dir, job)):
             return downloaded, False
         cached = self.path(job.id)
+        if not fetch:
+            return (cached, False) if cached.is_file() else None
         if not refresh and self._current(job, cached, live=live):
             return cached, False
         chunks = (chunk.encode() for chunk in self.client.logs(job.id, follow=False))

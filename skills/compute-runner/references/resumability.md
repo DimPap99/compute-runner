@@ -159,7 +159,7 @@ output_patterns:
 Continue with the queue, never by hand. Do not locate, copy, or edit checkpoint files, and do not write a continuation YAML for the same code.
 
 1. Stop the old job only when the user asked to stop it.
-2. Wait until its downloads settle and `outputs_ready` is true.
+2. Wait until its downloads settle and `downloads` is `complete`.
 3. Run `compute-runner agent continue JOB_ID --request-key KEY`. To continue on another account, for example when the first account's GPU quota is exhausted, add `--account ID` after the user chooses it (see `compute-runner agent accounts`).
 4. Inspect the new job's initial log for `RESUMED_FROM` at the expected epoch or step.
 

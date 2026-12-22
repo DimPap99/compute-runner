@@ -18,12 +18,19 @@ from .worker.capacity import POOLS, Capacity, Discovery, DiscoveryFile
 class CapacityView:
     """Each account's slots, GPU time and the runs holding them, at one moment."""
 
-    def __init__(self, client, *, live: bool = False, account: str | None = None):
-        """account limits the view, and a live one's requests, to that account."""
+    def __init__(
+        self, client, *, live: bool = False, account: str | None = None, provider: str | None = None
+    ):
+        """account limits the view, and a live one's requests, to that account; provider to that
+        provider's accounts."""
         self.client = client
         self.config = client.config
         self.selected = self.config.account(account).id if account else None
-        self.accounts = [item for item in self.config.accounts if self.selected in (None, item.id)]
+        self.accounts = [
+            item
+            for item in self.config.accounts
+            if self.selected in (None, item.id) and provider in (None, item.provider)
+        ]
         self.found = self._discover(live)
         self.now = time.time()
         self.jobs = client.store.list(ACTIVE)
@@ -75,6 +82,29 @@ class CapacityView:
         if found.devices:
             row["devices"] = found.devices
         return row | self.checked(account.id)
+
+    def machine_row(self, account: str, profile: dict | None) -> dict:
+        """What the last reading of an account's machine found (D-8): the memory available to new work,
+        and each GPU its jobs may use, with its free and total memory, how many other processes use it
+        (other_processes; null: they could not be read) and whether a run of this runner holds it
+        (ours). profile is the machine as its runs recorded it (Store.machine_profiles)."""
+        found = self.found[account]
+        gpus = [
+            dict(
+                index=gpu["index"],
+                name=gpu.get("name"),
+                memory_free=gpu.get("memory_free"),
+                memory_total=gpu.get("memory_total"),
+                other_processes=gpu.get("foreign"),
+                ours=gpu.get("ours"),
+            )
+            for gpu in found.gpus
+        ]
+        return (
+            dict(account=account)
+            | self.checked(account)
+            | dict(memory_available=found.memory_available, gpus=gpus, profile=profile)
+        )
 
     @staticmethod
     def totals(rows: list[dict]) -> dict:
