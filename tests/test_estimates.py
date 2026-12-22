@@ -13,6 +13,7 @@ import pytest
 from compute_runner import Account, Config, JobSpec
 from compute_runner.estimates import RECENT, Estimator, time_factors
 from compute_runner.models import Attempt, JobRecord
+from compute_runner.providers import RemoteError
 from compute_runner.store import Store
 from compute_runner.worker import preparation
 
@@ -193,6 +194,36 @@ def test_d5_the_preparer_records_how_long_each_bundle_took_to_upload(setup, tmp_
     worker.tick()
     assert client.get(submitted.id).state == "remote_queued"
     assert client.store.uploaded(submitted.account, [bundle["digest"]]) == {bundle["digest"]}
+    assert client.store.upload_rates(RECENT) == {
+        submitted.account: pytest.approx(bundle["bytes"] / (2 * CALL_SECONDS))
+    }
+
+
+def test_d5_an_upload_cut_off_and_resumed_counts_the_time_of_both_calls(setup, tmp_path, monkeypatch):
+    """The resumed call sends only what the first did not (D-11), so the rate needs both calls' time."""
+    client, backend, spec = setup
+    clock = itertools.count(step=CALL_SECONDS)
+    monkeypatch.setattr(preparation, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train.csv").write_text("a,b\n1,2\n")
+    submitted = client.submit(spec.model_copy(update={"inputs": {"data": data}}))
+    [bundle] = submitted.snapshot["inputs"].values()
+    upload, calls = backend.ensure_bundle, []
+
+    def cut_off_once(found):
+        calls.append(found["digest"])
+        if len(calls) == 1:
+            raise RemoteError("Uploading bundle failed: connection reset")
+        return upload(found)
+
+    monkeypatch.setattr(backend, "ensure_bundle", cut_off_once)
+    worker = client.worker()
+    worker.tick()
+    assert client.get(submitted.id).state == "preparing"
+    due(client, submitted.id)
+    worker.tick()
+    assert client.get(submitted.id).state == "remote_queued"
     assert client.store.upload_rates(RECENT) == {
         submitted.account: pytest.approx(bundle["bytes"] / (2 * CALL_SECONDS))
     }

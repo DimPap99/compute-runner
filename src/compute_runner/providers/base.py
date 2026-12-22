@@ -44,6 +44,23 @@ class Inventory:
     gpu_refresh_at: float | None = None
     # GPU models on the machine, where the provider can tell.
     devices: list[str] = field(default_factory=list)
+    # Memory new work can use on the machine, in bytes, where the provider can tell (D-8).
+    memory_available: int | None = None
+    # Each GPU the account's runs may use, where the provider can tell (D-8): index, name, memory_total
+    # and memory_free in bytes, foreign (how many other processes use it; None: unknown) and ours (a
+    # run of this runner holds it). A new run gets a free one with the most free memory.
+    gpus: list[dict] = field(default_factory=list)
+
+
+def busy_gpus(gpus: list[dict]) -> int:
+    """How many of these GPUs (as Inventory.gpus) other processes use while no run of this runner holds
+    them (D-8). One whose processes are unknown (foreign None) counts as free, as before D-8."""
+    return sum(1 for gpu in gpus if not gpu.get("ours") and gpu.get("foreign"))
+
+
+def other_processes(busy: int, total: int) -> str:
+    """Why GPUs are taken, such as "1 of its 2 GPUs runs other processes"."""
+    return f"{busy} of its {total} GPUs {'runs' if busy == 1 else 'run'} other processes"
 
 
 @dataclass(frozen=True)
@@ -94,10 +111,19 @@ class Provider(ABC):
 
     def inventory(self) -> Inventory:
         """The runs holding the account's slots and its GPU time, read now."""
-        runs = {ref.lower(): kind for ref, kind in self.active_runs().items()}
+        return self._inventory(self.active_runs())
+
+    def _inventory(self, runs: dict[str, str], **machine) -> Inventory:
+        """An Inventory of runs ({ref: cpu|gpu|unknown}) with the account's GPU time, and what an adapter
+        read of the machine (Inventory's other fields)."""
         quota = self.quota()
         gpu = quota.get("gpu")
-        return Inventory(runs, gpu["available_seconds"] if gpu else 0, quota.get("refresh_at"))
+        return Inventory(
+            {ref.lower(): kind for ref, kind in runs.items()},
+            gpu["available_seconds"] if gpu else 0,
+            quota.get("refresh_at"),
+            **machine,
+        )
 
     def diagnose(self) -> dict:
         """What doctor reports for the account: quota, active runs, and any warning."""

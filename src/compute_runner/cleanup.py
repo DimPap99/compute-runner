@@ -1,11 +1,13 @@
 """What this runner left behind, on each account and in the state directory, and what may go.
 
 Only runner-made things are considered: launch notebooks and run folders, bundle datasets and
-bundles, the state directory's snapshots, staging folders, upload folders and log copies, and the
-queue's job records. Results folders are the user's and never touched. An item is reclaimable only
-when every job that uses it is finished, its outputs are downloaded (or not wanted), and it
-finished before the cutoff. Remote items this queue does not know are reported as unknown and
-never deleted. Local snapshots stay unless include_snapshots, since retry and continue need them.
+bundles, SSH machines' shared environments, the state directory's snapshots, staging folders,
+upload folders and log copies, and the queue's job records. Results folders are the user's and
+never touched. An item is reclaimable only when every job that uses it is finished, its outputs
+are downloaded (or not wanted), and it finished before the cutoff; an environment, which no single
+job owns, when it was last used before the cutoff. Remote items this queue does not know are
+reported as unknown and never deleted. Local snapshots stay unless include_snapshots, since retry
+and continue need them.
 
 A job's record goes last, and only when nothing remote would be left without it: after a cleanup
 that checked every account found each remote item of the job reclaimable, and deleted them.
@@ -19,7 +21,7 @@ from dataclasses import asdict, astuple, dataclass, field
 from pathlib import Path
 
 from .bundle import PAYLOAD
-from .models import COLLECTED, JobRecord
+from .models import ACTIVE, COLLECTED, JobRecord
 from .providers import Artifact, safe_message, short
 from .runtime import tree_size
 
@@ -28,6 +30,8 @@ RECLAIMABLE, KEPT, UNKNOWN = "reclaimable", "kept", "unknown"
 LOCAL_KINDS = {"bundles": "snapshot", "uploads": "upload", "jobs": "staging", "logs": "log"}
 # A job's record in the queue, and the unpacked copy of a bundle that versions before 0.6 kept.
 RECORD, UNPACKED = "record", "unpacked"
+# A virtual environment an SSH machine's runs share; no single job uses it.
+ENVIRONMENT = "environment"
 
 
 @dataclass
@@ -125,7 +129,9 @@ class Cleanup:
         return [self._judge_artifact(account, artifact) for artifact in artifacts]
 
     def _judge_artifact(self, account: str, artifact: Artifact) -> Item:
-        if artifact.attempt is not None:
+        if artifact.kind == ENVIRONMENT:
+            verdict = self._environment(account, artifact.modified_at)
+        elif artifact.attempt is not None:
             job = self.index.attempts.get((account, artifact.attempt.lower()))
             verdict = self._job(job) if job else Verdict(UNKNOWN, "not launched by this queue")
         else:
@@ -252,6 +258,17 @@ class Cleanup:
         if verdict.verdict == RECLAIMABLE and self.index.users(digest) and not self.include_snapshots:
             return Verdict(KEPT, "retry and continue need it; --include-snapshots removes it")
         return verdict
+
+    def _environment(self, account: str, last_used: float | None) -> Verdict:
+        """A machine's shared environment may go once unused since the cutoff, while no job of this
+        queue is active on the account: a run starting there may be about to use it. The machine
+        also refuses to remove one that a running supervisor uses."""
+        jobs = self.index.by_id.values()
+        if active := next((job for job in jobs if job.account == account and job.state in ACTIVE), None):
+            return Verdict(KEPT, f"job {active.id} is {active.state} on {account}", active.id)
+        if last_used is not None and last_used > self.cutoff:
+            return Verdict(KEPT, "used recently")
+        return Verdict(RECLAIMABLE, "not used since the cutoff")
 
     def _orphan(self, modified: float | None) -> Verdict:
         if modified is not None and modified > self.cutoff:

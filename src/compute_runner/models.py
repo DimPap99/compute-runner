@@ -149,6 +149,10 @@ class JobSpec(Model):
         return {alias: ref for alias, ref in found.items() if ref and ref[0] != "job"}
 
 
+# USER@HOST[:PORT] of a jump host; a port up to five digits, checked by the connection.
+JUMP = re.compile(r"^(?P<user>[^@\s:/]+)@(?P<host>[^@\s:/]+)(?::(?P<port>\d{1,5}))?$")
+
+
 class SshSettings(Model):
     """How to reach one machine over SSH. Its key or password is in the credentials file."""
 
@@ -168,6 +172,11 @@ class SshSettings(Model):
     # Limits for jobs that set none themselves; see JobSpec.
     memory_limit: ByteSize | None = Field(default=None, gt=0)
     core_limit: float | None = Field(default=None, gt=0)
+    # Which of the machine's GPUs runs may use, by nvidia-smi index (D-8); None: the first gpu_limit.
+    gpus: list[int] | None = None
+    # A machine reached through another one, USER@HOST[:PORT]: logged in to with the same key or
+    # password, its host key checked as strictly as the machine's (D-11; docs/ssh.md, "Jump host").
+    jump: str | None = None
 
     @field_validator("workdir")
     @classmethod
@@ -177,6 +186,28 @@ class SshSettings(Model):
         if not parts or PurePosixPath(value).is_absolute() or any(part in {".", ".."} for part in parts):
             raise ValueError("workdir must be a folder below the home folder, such as .compute-runner")
         return PurePosixPath(value).as_posix()
+
+    @field_validator("gpus")
+    @classmethod
+    def distinct_devices(cls, value):
+        if value is not None and (not value or len(set(value)) != len(value) or min(value) < 0):
+            raise ValueError("gpus must name distinct GPU indexes, such as 0,2")
+        return value
+
+    @field_validator("jump")
+    @classmethod
+    def one_hop(cls, value):
+        if value is not None and not JUMP.match(value):
+            raise ValueError("jump must be USER@HOST or USER@HOST:PORT")
+        return value
+
+    @property
+    def jump_hop(self) -> tuple[str, str, int] | None:
+        """The jump host as (user, host, port), or None for a direct connection."""
+        if self.jump is None:
+            return None
+        found = JUMP.match(self.jump)
+        return found["user"], found["host"], int(found["port"] or 22)
 
 
 class Account(Model):
@@ -196,9 +227,10 @@ class Account(Model):
     @model_validator(mode="before")
     @classmethod
     def ssh_defaults(cls, data):
-        # A machine offers GPU slots only when the user says how many GPUs it has.
+        # A machine offers GPU slots only when the user says how many GPUs it has, or which.
         if isinstance(data, dict) and data.get("provider") == "ssh" and data.get("gpu_limit") is None:
-            data = {**data, "gpu_limit": 0}
+            gpus = (data.get("ssh") or {}).get("gpus") if isinstance(data.get("ssh"), dict) else None
+            data = {**data, "gpu_limit": len(gpus) if gpus else 0}
         return data
 
     @model_validator(mode="after")
@@ -207,11 +239,20 @@ class Account(Model):
             raise ValueError("SSH accounts, and only they, need host settings")
         if self.provider == "ssh" and self.credentials is not None:
             raise ValueError("SSH accounts take a key or password file, not credentials")
+        if self.ssh and self.ssh.gpus is not None and self.gpu_limit > len(self.ssh.gpus):
+            raise ValueError(f"gpu_limit is {self.gpu_limit}, but gpus names only {len(self.ssh.gpus)} GPUs")
         return self
 
     @property
     def id(self) -> str:
         return f"{self.provider}:{self.user}"
+
+    @property
+    def gpu_devices(self) -> list[int]:
+        """The GPU indexes an SSH account's runs may use: its gpus, else the first gpu_limit (D-8)."""
+        if self.ssh and self.ssh.gpus is not None:
+            return list(self.ssh.gpus)
+        return list(range(self.gpu_limit))
 
 
 class Config(Model):

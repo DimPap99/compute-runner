@@ -173,14 +173,16 @@ class Placement(Component):
         super().__init__(context)
         self.datasets = datasets
 
-    def map(self, pending: list[JobRecord], capacity: Capacity, now: float) -> dict[str, Placed]:
+    def map(
+        self, pending: list[JobRecord], capacity: Capacity, estimator: Estimator, now: float
+    ) -> dict[str, Placed]:
         """Where each pending job that placement may move should start, by job ID.
 
         Jobs without an estimate on any account they may go to are left out, for the usual path.
-        capacity carries each account's latest discovery. A job's age is the dispatch cycles it has
-        waited, counted from its creation, so it need not be written every cycle.
+        capacity carries each account's latest discovery; estimator is the dispatch cycle's. A job's
+        age is the dispatch cycles it has waited, counted from its creation, so it need not be written
+        every cycle.
         """
-        estimator = Estimator(self.store, self.config)
         memory = self.store.machine_memory()
         options = {
             job.id: self._options(job, capacity, estimator, memory)
@@ -211,15 +213,17 @@ class Placement(Component):
 
     def _options(self, job: JobRecord, capacity: Capacity, estimator: Estimator, memory: dict) -> dict:
         """The job's estimate on each account it may go to: one whose runs are known, whose GPU time
-        and memory fit the estimate where they are known, and that it can reach, with dataset copies
-        only where they are allowed."""
+        and memory fit the estimate where they are known, whose machine admits the job now (D-8:
+        D-6 keeps a job off a shared machine short of free memory), and that it can reach, with
+        dataset copies only where they are allowed."""
         allowed = self.config.transfer or job.transfer
         found = {}
         for account in self.config.accounts:
             discovery = capacity.discovery.get(account.id)
             if not (discovery and discovery.known) or not (estimate := estimator.estimate(job, account.id)):
                 continue
-            if self._fits(job, estimate, discovery, memory.get(account.id)):
+            fits = self._fits(job, estimate, discovery, memory.get(account.id))
+            if fits and not capacity.admission(job, account.id, estimator):
                 copy = self.reach(job, account.id)
                 if copy is False or (copy and allowed):
                     found[account.id] = estimate

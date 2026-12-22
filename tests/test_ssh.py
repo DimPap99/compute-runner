@@ -5,6 +5,7 @@ and only replaces the transport, so these tests need no SSH server. test_real_ss
 same flow over SSH when KGR_TEST_SSH names a machine.
 """
 
+import importlib.util
 import json
 import os
 import shlex
@@ -53,6 +54,7 @@ class LocalSftp:
     def open(self, path, mode="r"):
         stream = open(path, mode)
         stream.prefetch = lambda: None
+        stream.set_pipelined = lambda pipelined=True: None
         stream.stat = lambda: os.fstat(stream.fileno())
         return stream
 
@@ -176,7 +178,10 @@ def test_a_workload_runs_detached_and_its_outputs_come_back(lab):
     assert bundles and all(not os.stat(path / "files").st_mode & stat.S_IWUSR for path in bundles)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("ensurepip") is None, reason="python -m venv needs ensurepip")
 def test_requirements_install_into_a_virtual_environment_of_the_run(lab):
+    """A real build of the shared environment (D-11); its sharing logic is tested without ensurepip
+    in test_transfers."""
     (lab.project / "requirements.txt").write_text("")
     (lab.project / "env.py").write_text(
         "import os, sys\nfrom pathlib import Path\n"
@@ -185,7 +190,8 @@ def test_requirements_install_into_a_virtual_environment_of_the_run(lab):
     spec = JobSpec(source=lab.project, entrypoint="env.py", internet=True, requirements="requirements.txt")
     [job] = settle(lab.client, lab.client.submit(spec).id, seconds=180)
     assert job.state == "succeeded", (job.result_dir / "run.log").read_text()
-    assert (job.result_dir / "outputs/python.txt").read_text().endswith("/venv")
+    prefix = Path((job.result_dir / "outputs/python.txt").read_text())
+    assert prefix.parent == lab.machine.home / ".compute-runner/envs" and (prefix / "ready").is_file()
 
 
 def test_cancel_stops_the_whole_process_group(lab):
@@ -454,10 +460,14 @@ def test_a_dropped_connection_during_an_upload_is_retried(lab, monkeypatch):
     (lab.tmp / "data/x.csv").write_text("1\n")
     (lab.project / "t.py").write_text("print(1)\n")
 
-    def dropped(self, local, remote, confirm=True):
-        raise paramiko.SSHException("Server connection dropped")
+    opened = LocalSftp.open
 
-    monkeypatch.setattr(LocalSftp, "put", dropped)
+    def dropped(self, path, mode="r"):
+        if path.endswith("payload.zip.part"):
+            raise paramiko.SSHException("Server connection dropped")
+        return opened(self, path, mode)
+
+    monkeypatch.setattr(LocalSftp, "open", dropped)
     job = lab.client.submit(
         JobSpec(source=lab.project, entrypoint="t.py", internet=True, inputs={"data": lab.tmp / "data"})
     )
@@ -619,9 +629,11 @@ def test_a_file_that_changes_while_downloaded_does_not_replace_the_saved_one(lab
 
     def listed_before_a_change(command, **arguments):
         found = call(command, **arguments)
-        if command == "files":
+        if command == "files":  # As if written again after the listing, with the same size.
+            seconds_later = 2  # More than a second, as SFTP gives modification times in whole seconds.
             for item in found["files"]:
-                item["sha256"] = "0" * 64
+                later = item["mtime_ns"] + seconds_later * 10**9
+                os.utime(Path(arguments["root"], item["name"]), ns=(later, later))
         return found
 
     lab.machine._call = listed_before_a_change
@@ -824,10 +836,10 @@ def test_real_ssh_server(tmp_path, monkeypatch):
 
 
 def test_doctor_warns_when_the_machine_has_fewer_gpus_than_its_slots(lab):
-    # The test machine has no nvidia-smi, so its two GPU slots are more than it has.
+    # The test machine has no nvidia-smi, so it lists neither of the two GPUs runs may use.
     found = lab.machine.diagnose()
-    assert found["machine"]["gpus"] == []
-    assert found["warning"] == "gpu_limit is 2, but nvidia-smi lists 0 GPUs"
+    assert found["machine"]["gpus"] == [] and found["machine"]["gpu_use"] == []
+    assert found["warning"] == "Runs may use GPUs 0, 1, but nvidia-smi does not list 0, 1"
     assert lab.machine.inventory().devices == []
 
 
@@ -950,7 +962,8 @@ def test_d9_a_job_over_its_memory_limit_ends_out_of_memory(lab):
 
 
 def test_doctor_warns_when_runs_cannot_have_a_scope_of_their_own(lab):
-    machine = {"python": "3.12.3", "gpus": ["A", "B"], "linger": False, "scope": False}
+    gpu_use = [{"index": index, "name": name, "foreign": 0} for index, name in enumerate("AB")]
+    machine = {"python": "3.12.3", "gpus": ["A", "B"], "gpu_use": gpu_use, "linger": False, "scope": False}
     assert "loginctl enable-linger" in lab.machine._setup_warning(machine)
     assert "'systemd-run --user --scope' fails" in lab.machine._setup_warning({**machine, "linger": True})
     lab.machine.settings = lab.machine.settings.model_copy(update={"scope": False})

@@ -13,7 +13,7 @@ from compute_runner import Client, JobSpec
 from compute_runner.cli import app
 from compute_runner.estimates import Estimate
 from compute_runner.models import Attempt, JobRecord
-from compute_runner.worker import Discovery, DiscoveryFile, placement
+from compute_runner.worker import Discovery, DiscoveryFile, dispatch
 from compute_runner.worker.placement import Slots, min_min
 
 from conftest import FakeProvider, checkpoints, due, make_config
@@ -56,9 +56,9 @@ class FakeEstimator:
 
 
 def estimated(monkeypatch, runs, remaining=None, **fields) -> FakeEstimator:
-    """Make the worker's placement use a FakeEstimator; the test may change its table later."""
+    """Make the worker's dispatch cycles use a FakeEstimator; the test may change its table later."""
     fake = FakeEstimator(runs, remaining, **fields)
-    monkeypatch.setattr(placement, "Estimator", lambda store, config: fake)
+    monkeypatch.setattr(dispatch, "Estimator", lambda store, config: fake)
     return fake
 
 

@@ -84,7 +84,7 @@ Output downloads and full log caches have no configured size limit. Before writi
 
 Downloads use the environment's proxy and certificate settings by default. [Strict mode](operations.md#strict-mode) ignores them and fetches only public HTTPS addresses.
 
-The workload uses the provider's Python: Kaggle's environment, or the machine's `python3` (with a virtual environment of the run when it has requirements). A configured requirements file is installed before execution. Local virtual environments and process environment variables are not forwarded. `env` is only for nonsecret configuration: secret-like variable names and recognizable credential values are rejected because these values are stored with the job and shipped with the workload.
+The workload uses the provider's Python: Kaggle's environment, or the machine's `python3` (with a read-only virtual environment, shared by the runs with the same requirements, when it has requirements; see [Environments](ssh.md#environments)). A configured requirements file is installed before execution. Local virtual environments and process environment variables are not forwarded. `env` is only for nonsecret configuration: secret-like variable names and recognizable credential values are rejected because these values are stored with the job and shipped with the workload.
 
 ## Optional resumable training
 

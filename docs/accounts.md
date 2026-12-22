@@ -13,7 +13,7 @@ compute-runner account remove kaggle:bob
 
 Every account checks that its credentials authenticate as its user, so a global token cannot act for another account. An account cannot be removed while unfinished jobs, or pending downloads, use it. Failed downloads of its runs are not retried while it is removed and resume if it is added again.
 
-SSH machines are accounts too; see [SSH machines](ssh.md).
+SSH machines are accounts too; see [SSH machines](ssh.md). On a machine others use as well, `account add ssh NAME --gpus 0,2` says which GPUs jobs may use, by `nvidia-smi` index; see [Shared machines](ssh.md#shared-machines).
 
 The worker reads accounts and settings when it starts. After `account add`, `account remove`, or `init`, apply the change with `compute-runner service restart`; these commands print that reminder while a worker is running. Until then, a job submitted to a newly added account waits with a reason saying the running worker does not know its account.
 
@@ -24,7 +24,7 @@ compute-runner submit train.py --gpu --account kaggle:bob
 compute-runner move JOB_ID --account kaggle:alice
 ```
 
-When a waiting job cannot start on its account, because its slots are busy, its GPU quota is exhausted, or the account cannot be checked, the failover policy decides what happens:
+When a waiting job cannot start on its account, because its slots are busy, its GPU quota is exhausted, its [shared machine](ssh.md#shared-machines) lacks the memory it needs, or the account cannot be checked, the failover policy decides what happens. It moves a job only to an account whose machine has the memory for it:
 
 | Policy | Behavior |
 | --- | --- |
@@ -67,9 +67,9 @@ compute-runner account import ~/accounts.export                    # on the othe
 compute-runner service restart                                     # if a worker runs there
 ```
 
-The export holds each account's settings and its secrets, whether they are in the credentials file or in files an older configuration names. An SSH key travels as the key file itself; import saves it as `~/.config/compute-runner/keys/ssh-NAME`, readable by you alone, and `account remove` deletes it. The machines' host keys, from `~/.ssh/known_hosts` or the runner's own `known_hosts`, are trusted on the other computer too, so it needs no `--trust-new-host`. Accounts that log in with their provider's defaults (`~/.kaggle`, `KAGGLE_*`, ssh-agent or the keys in `~/.ssh`) are exported without secrets and listed under `without_secrets`: set up those defaults on the other computer, or add the secrets there with `account add`. Worker-wide settings from `init` are not exported.
+The export holds each account's settings and its secrets, whether they are in the credentials file or in files an older configuration names. An SSH key travels as the key file itself; import saves it as `~/.config/compute-runner/keys/ssh-NAME`, readable by you alone, and `account remove` deletes it. The machines' host keys, and those of their [jump hosts](ssh.md#jump-host), from `~/.ssh/known_hosts` or the runner's own `known_hosts`, are trusted on the other computer too, so it needs no `--trust-new-host`; `without_host_keys` lists the SSH accounts whose machine or jump host has no known key to export. Accounts that log in with their provider's defaults (`~/.kaggle`, `KAGGLE_*`, ssh-agent or the keys in `~/.ssh`) are exported without secrets and listed under `without_secrets`: set up those defaults on the other computer, or add the secrets there with `account add`. Worker-wide settings from `init` are not exported.
 
-Import adds the accounts the computer does not have, after its own and in the export's order. An account it already has keeps its place and ID, and takes the export's settings and secrets; one exported without secrets keeps the secrets it has. A machine whose host key the computer already knows keeps that key, and if the keys differ, `host_keys` says so and the account's key is not changed. Importing the same file again changes nothing.
+Import adds the accounts the computer does not have, after its own and in the export's order. An account it already has keeps its place and ID, and takes the export's settings and secrets; one exported without secrets keeps the secrets it has. A machine whose host key the computer already knows keeps that key, and if the keys differ, `host_keys` says so and the account's key is not changed; `jump_host_keys` says the same of each jump host. Importing the same file again changes nothing.
 
 The file is encrypted with AES-256-GCM under a key derived from the passphrase with scrypt, so a wrong passphrase or a damaged file is refused. Anyone with both the file and the passphrase can use your accounts: choose a long passphrase (at least 8 characters), keep the file private, and delete it once it is imported. It is written readable by you alone, and a submission whose source or inputs contain it is refused, as for any credential.
 

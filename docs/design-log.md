@@ -126,7 +126,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A job waits, with a reason, while the machine's available memory is below 1.2 times its estimated peak.
   - This is best effort: another user can start between the check and the start. `docs/ssh.md` says so.
 - Consequences: discovery records each machine's free memory and GPU use. `agent machines` shows them (D-12).
-- Check: `test_d8_a_gpu_busy_with_another_users_process_is_not_handed_out`, `test_d8_a_job_waits_while_free_memory_is_below_its_peak`.
+- Check: `test_d8_a_gpu_busy_with_another_users_process_is_not_handed_out`, `test_d8_a_job_waits_while_free_memory_is_below_its_peak` (tests/test_admission.py, with the other `test_d8_*` tests there: reservation since the reading, failover, placement, GPU memory, unreadable GPU processes).
 
 ## D-9: Per-job limits through the same systemd scope, off unless set (2026-12-22)
 - Question: whether and how to cap a job's memory and CPU (G4).
@@ -160,7 +160,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A single-hop `--jump USER@HOST[:PORT]`, with strict host keys on both hops.
   - `~/.ssh/config` stays unread.
 - Consequences: `agent cleanup` lists cached environments too.
-- Check: `test_d11_an_upload_cut_halfway_resumes_from_its_offset`, `test_d11_the_archive_is_removed_once_the_bundle_is_ready`, `test_d11_runs_with_the_same_requirements_share_one_environment`, `test_d11_a_job_reaches_its_machine_through_a_jump_host` (real SSH, D-14).
+- Check: `test_d11_an_upload_cut_halfway_resumes_from_its_offset`, `test_d11_the_archive_is_removed_once_the_bundle_is_ready`, `test_d11_runs_with_the_same_requirements_share_one_environment` (tests/test_transfers.py, with the other `test_d11_*` tests there: environments under cancel and timeout, helper pruning, cleanup, the jump connection with fakes); `test_d5_an_upload_cut_off_and_resumed_counts_the_time_of_both_calls`; `test_d11_a_job_reaches_its_machine_through_a_jump_host` (real SSH, D-14).
 
 ## D-12: LLM interface: an MCP server over the same agent methods, with approval enforced by the client (2026-12-22)
 - Question: how an LLM drives the runner by calling predetermined operations, without composing commands or code (G9).
@@ -312,3 +312,29 @@ Facts checked on the build machine (Ubuntu, systemd 259, cgroup v2, the owner's 
   - `agent estimate` takes a workload (as `agent submit` does) or job IDs; `submit --dry-run` includes the same list.
   - A dry run's bundles have sizes but no digests yet, so all of them count as uploads, and the category that needs the source digest cannot match.
 - **Not measured.** The cost of a dispatch cycle under `estimate`: Min-min is O(n²·m) for n waiting jobs and m slots. No benchmark or replay ran in this phase. The replay that would compare Min-min with Sufferage, or `estimate` with `preference`, on the owner's history is an experiment that comes with its parameters first.
+
+## Changes made while building phase 4 (2026-12-22)
+- **Settings.** SSH accounts gain `gpus` (`--gpus 0,2`; without `--gpu-limit` it sets the limit to their number; `--gpus none` removes the list) and `jump` (`--jump USER@HOST[:PORT]`; `--jump none`). `gpu_limit` may not exceed the GPUs `gpus` names.
+- **D-8, one reading per discovery.** The helper's `inventory` returns the runs, `MemAvailable` and each GPU's free memory and compute processes in one call. It replaces two calls (`runs`, and `info`, which also probed systemd scopes each time). `info` takes GPU names from the same parser. Saved discoveries gain `memory_available` and `gpus`.
+- **D-8, whose GPU processes.** Planned: a process without the runner's marker is another user's. Built: a process that carries none of the markers of this work directory's live runs. Otherwise the leftover processes of a run whose supervisor died, or another queue's runs, would hold a GPU unseen and it would be handed out again.
+- **D-8, nvidia-smi.** The query fields (`index,uuid,name,memory.total,memory.free`; `gpu_uuid,pid` of `--query-compute-apps`) are own knowledge. NVIDIA's documentation confirms `--query-gpu=uuid` and `--query-compute-apps` but does not list the compute-apps fields, and the build machine has no nvidia-smi. Rows that do not parse are skipped. A failed process query means "unknown", which blocks nothing, and `doctor` says so.
+- **D-8, admission.** One rule, `Capacity.admission`, checked on the job's own account, on failover targets, at placement's chosen slot, in placement's candidates, and again after uploads:
+  - Memory: wait while the available memory, less the estimated peaks of this queue's runs on the account accepted after the reading (not in it yet), is below 1.2 × the job's estimated peak.
+  - GPU memory: some free GPU must have the job's estimated GPU peak free, after the runs started since the reading take the GPUs with the most free memory, as submit hands them out (own reasoning).
+  - Without an estimate or a reading, only the slots decide (today's behaviour).
+  - A refused job holds the later jobs of its account and pool for the cycle, so a large job is not starved by small ones behind it (own reasoning). They wait with "Queued behind a job waiting for memory on ACCOUNT".
+  - GPUs other processes use take GPU slots, beyond any GPUs `gpus` names in excess of `gpu_limit`.
+  - One Estimator per dispatch cycle now serves placement and admission.
+- **D-8, submit.** The GPU comes from a fresh reading at the start: allowed, not held by this runner, no other process, the most free memory; ties go to the lowest index.
+- **D-8, limitation.** A run of this queue accepted before the reading but not yet at its peak counts only with what it used then. Reserving peak minus current use, from the run's usage file, would close that; not built.
+- **D-11, uploads.** The part file is `bundles/DIGEST/payload.zip.part`. One helper call gives its size and SHA-256. It is continued only when it is no longer than the archive and the archive's first bytes hash the same, since an archive built again may compress differently (own reasoning). It is opened `r+b` and sought to its end, not with SFTP's append flag, which some servers ignore (own knowledge), and renamed only at full size. The upload time recorded for D-5 now includes calls that failed partway, because the call that resumes sends only the rest.
+- **D-11, the archive** is deleted once the bundle is marked ready, with any part, and only inside the bundle's own folder. Bundles made ready by earlier versions keep theirs until cleanup.
+- **D-11, downloads.** Planned: skip files the client holds, by size and mtime. Built: the listing gives name, size and mtime and no hash; the sink chooses by name before anything is read; the adapter hashes while streaming and checks size and mtime again before keeping a file. SFTP gives whole seconds, so a rewrite of the same size within the second it was listed in goes unseen.
+- **D-11, environments.**
+  - The key also includes the interpreter's real path, since system site packages tie an environment to its interpreter (own reasoning).
+  - `envs/KEY` is built under `envs/KEY.lock`, marked ready, then made read-only. `KEY.used` records the last use. `state.json` names the environment. The lock file outlives a removed environment.
+  - The build runs as a step of the run, under its deadline and cancel and measured like the workload, before the workload starts. The launch config's `requirements_installed` stops the runtime from installing again.
+- **D-11, helper versions** are pruned after a new one is uploaded, unless a process of the user runs the file. A call whose helper another runner pruned fails transiently and uploads it again.
+- **D-11, jump host.** A single hop through a direct-tcpip channel; both connections are made again when either drops. `--trust-new-host` trusts and prints both keys, the jump host's first, then the machine's, read through a login to the jump host. Exports carry `jump_host_keys`. Imports now read an export as a saved record, so settings a newer version added are dropped rather than refused. Tested with fakes; the real test belongs to D-14.
+- **D-11, cleanup.** An environment may go once last used before the cutoff while no job of this queue is active on its account. The machine refuses while a live supervisor names it.
+- **Known risk.** Two queues uploading the same bundle to one machine at once share one part file. A mixed result fails verification at unpack, as a definitive error that blocks the job until it is retried.

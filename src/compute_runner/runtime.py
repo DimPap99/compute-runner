@@ -377,10 +377,11 @@ def json_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def file_digest(path):
+def file_digest(path, size=None):
+    """The SHA-256 of a file, or of its first size bytes."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
+        while chunk := stream.read(MIB if size is None else min(MIB, size - stream.tell())):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -523,7 +524,8 @@ def bootstrap(config):
     _export_environment(config, inputs, root / "outputs")
     os.chdir(project)
     sys.path.insert(0, str(project))
-    if config.get("requirements"):
+    # On SSH machines the supervisor installed them, into the read-only environment this runs in.
+    if config.get("requirements") and not config.get("requirements_installed"):
         mark_phase(root, "install")
         _install_requirements(project / safe_relative(config["requirements"]))
     sys.argv = [config.get("entrypoint") or config["module"], *config["args"]]
@@ -600,8 +602,8 @@ def _export_environment(config, inputs, output):
     os.environ["PYTHONUNBUFFERED"] = "1"
 
 
-def _install_requirements(requirements):
-    pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
+def _install_requirements(requirements, python=sys.executable):
+    pip = [python, "-m", "pip", "install", "--disable-pip-version-check"]
     subprocess.run([*pip, "-r", str(requirements)], check=True)
 
 

@@ -38,6 +38,8 @@ class ExportedAccount(Model):
     secrets: dict[str, str] = Field(default_factory=dict)
     # An SSH machine's known host keys: {type: base64}, as known_hosts lists them.
     host_keys: dict[str, str] = Field(default_factory=dict)
+    # Its jump host's, likewise, when it has one.
+    jump_host_keys: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def provider_fields(self):
@@ -47,6 +49,8 @@ class ExportedAccount(Model):
             raise ValueError(f"{self.account.id} has unknown secrets: {', '.join(sorted(unknown))}")
         if self.host_keys and provider != "ssh":
             raise ValueError(f"{self.account.id} is not an SSH machine and has no host keys")
+        if self.jump_host_keys and not (provider == "ssh" and self.account.ssh.jump):
+            raise ValueError(f"{self.account.id} has no jump host, so no jump host keys")
         return self
 
 
@@ -73,8 +77,13 @@ def exported(account: Account) -> ExportedAccount:
         raise ValueError(f"Cannot read the credentials of {account.id}: {error}") from None
     # The files an older configuration names are read into secrets above.
     settings = account.model_dump(exclude={"credentials": True, "ssh": {"key", "password_file"}})
-    host_keys = exported_host_keys(account) if account.provider == "ssh" else {}
-    return ExportedAccount(account=settings, secrets=secrets, host_keys=host_keys)
+    keys = {}
+    if account.provider == "ssh":
+        keys = {
+            "host_keys": exported_host_keys(account),
+            "jump_host_keys": exported_host_keys(account, jump=True),
+        }
+    return ExportedAccount(account=settings, secrets=secrets, **keys)
 
 
 def install_secrets(account_id: str, secrets: dict) -> None:
@@ -129,4 +138,5 @@ def unseal(sealed: dict, passphrase: str) -> AccountExport:
         plain = _cipher(passphrase, salt).decrypt(nonce, data, None)
     except (KeyError, TypeError, ValueError, InvalidTag):
         raise ValueError("Wrong passphrase, or the export is damaged") from None
-    return AccountExport.model_validate_json(plain)
+    # Read as a saved record: settings a newer version added are dropped, not refused.
+    return AccountExport.load(plain)

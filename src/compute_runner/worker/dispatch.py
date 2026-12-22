@@ -10,8 +10,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from ..estimates import Estimator
 from ..models import ACTIVE, PENDING, JobRecord, Pool
-from .capacity import Capacity, Discoverer, waiting_for_capacity
+from .capacity import Capacity, Discoverer, queued_behind_admission, waiting_for_capacity
 from .context import Component
 from .datasets import DatasetAccess
 from .placement import Placed, Placement
@@ -36,8 +37,12 @@ class Wait:
 
 @dataclass
 class Cycle:
-    """What one dispatch pass learned: why each (account, pool) waits, and which accounts could start work."""
+    """What one dispatch pass learned: why each (account, pool) waits, and which accounts could start work.
 
+    Its one Estimator, which reads the history once, serves placement and admission alike.
+    """
+
+    estimator: Estimator
     waiting: dict[tuple[str, Pool], Wait] = field(default_factory=dict)
     targets: dict[tuple[str, Pool], bool] = field(default_factory=dict)
 
@@ -62,9 +67,9 @@ class Dispatcher(Component):
         self.placement = Placement(context, datasets=datasets)
 
     def dispatch(self, pending: list[JobRecord]) -> None:
-        cycle = Cycle()
+        cycle = Cycle(Estimator(self.store, self.config))
         now = time.time()
-        placed = self._map(pending, now) if self.config.placement == "estimate" else {}
+        placed = self._map(pending, cycle, now) if self.config.placement == "estimate" else {}
         configured = {account.id for account in self.config.accounts}
         for original in pending:
             if self.stop.is_set():
@@ -83,18 +88,19 @@ class Dispatcher(Component):
             else:
                 self._place(job, cycle)
 
-    def _map(self, pending: list[JobRecord], now: float) -> dict[str, Placed]:
+    def _map(self, pending: list[JobRecord], cycle: Cycle, now: float) -> dict[str, Placed]:
         """Placement's choice for the jobs it may move, over every account's latest discovery."""
         for account in self.config.accounts:
             self.discoverer.refresh(account.id)
-        return self.placement.map(pending, self._capacity(), now)
+        return self.placement.map(pending, self._capacity(), cycle.estimator, now)
 
     def _start_placed(self, job: JobRecord, placed: Placed, cycle: Cycle, now: float) -> None:
         """Start a job on the slot placement chose when that slot is free now, moving the job there if
         needed; otherwise it waits, and is mapped again next cycle.
 
-        The account must also admit it now, counting jobs preparing there and any capacity rejection
-        this cycle: the provider is authoritative, and an estimate can see a busy slot as free.
+        The account must also admit it now, counting jobs preparing there, any capacity rejection this
+        cycle and the jobs started since the mapping (see _admission): the provider is authoritative,
+        and an estimate can see a busy slot as free.
         """
         key = (placed.account, job.pool)
         wait = cycle.waiting.get(key)
@@ -103,7 +109,7 @@ class Dispatcher(Component):
         elif wait and wait.account_unavailable:
             reason = wait.reason
         else:
-            reason = self.obstacle(*key, reserve=True)
+            reason = self.obstacle(*key, reserve=True) or self._admission(job, key, cycle)
         if reason:
             self._hold(job, reason)
             return
@@ -135,13 +141,28 @@ class Dispatcher(Component):
             return Wait(job.wait_reason or cycle.waiting[key].reason, True)
         if key not in cycle.waiting and (reason := self.obstacle(*key)):
             cycle.waiting[key] = Wait(reason, True)
-        return cycle.waiting.get(key)
+        if key in cycle.waiting:
+            return cycle.waiting[key]
+        reason = self._admission(job, key, cycle)
+        return Wait(reason, True) if reason else None
+
+    def _admission(self, job: JobRecord, key: tuple[str, Pool], cycle: Cycle) -> str | None:
+        """Why the account of key cannot take the job now (Capacity.admission); None if it can.
+
+        A job it refuses holds the later jobs of the same account and pool this cycle, so the queue
+        keeps its order and a large job is not starved by smaller ones behind it that fit (own
+        reasoning). They may fail over, but only to an account that admits them (see _alternative).
+        """
+        reason = self._capacity().admission(job, key[0], cycle.estimator)
+        if reason:
+            cycle.waiting[key] = Wait(queued_behind_admission(key[0]), True)
+        return reason
 
     def _fail_over(self, job: JobRecord, wait: Wait, cycle: Cycle) -> JobRecord | None:
         """The job moved to an account that can start it, or None once it is left waiting."""
         target, copy = None, False
         if wait.account_unavailable and self.config.failover != "off":
-            target, copy = self._alternative(job, cycle.targets)
+            target, copy = self._alternative(job, cycle)
         allowed = target and (not copy or self.config.transfer or job.transfer)
         # Only queued jobs move by themselves; one that is preparing keeps its uploads.
         if not (allowed and self.config.failover == "auto" and job.state == "queued"):
@@ -160,8 +181,10 @@ class Dispatcher(Component):
         job = self.store.get(job.id)
         if job.state != "preparing":
             return
-        # Recheck occupancy after uploads; external changes can still race; the provider is authoritative.
-        if self.discoverer.refresh(job.account).error or self._capacity().full(*key):
+        # Recheck occupancy and admission after uploads; external changes can still race; the provider is
+        # authoritative. A job refused here waits, preparing, until its account takes it.
+        refreshed = self.discoverer.refresh(job.account)
+        if refreshed.error or self._capacity().full(*key) or self._admission(job, key, cycle):
             return
         if not self.submitter.submit(job):
             cycle.waiting.setdefault(key, Wait(waiting_for_capacity(*key), True))
@@ -179,20 +202,23 @@ class Dispatcher(Component):
         reserved = sum(job.account == account and job.pool == pool for job in preparing)
         return self._capacity().obstacle(account, pool, reserved=reserved)
 
-    def _alternative(self, job: JobRecord, targets: dict) -> tuple[str | None, bool]:
+    def _alternative(self, job: JobRecord, cycle: Cycle) -> tuple[str | None, bool]:
         """The first other account, in preference order, that can start the job now: (account, copy).
 
         copy is true when that account cannot read some of the job's datasets, so they would be
         copied there; an account that reads them all wins over an earlier one that needs copies.
         Only aliased inputs can be copied. (None, False) when no account fits.
 
-        targets caches each account's availability for this cycle. Work already preparing
-        there counts, so a burst moves no more jobs than an account can start. Which accounts
-        the job can reach at all is Placement.reach's rule.
+        cycle.targets caches each account's availability for this cycle. Work already preparing
+        there counts, so a burst moves no more jobs than an account can start. The account's machine
+        must also admit the job (Capacity.admission), so a job never moves to one that lacks the
+        memory it waits for. Which accounts the job can reach at all is Placement.reach's rule.
         """
         fallback = None
         for account in self.config.accounts:
-            if account.id == job.account or not self._available(account.id, job.pool, targets):
+            if account.id == job.account or not self._available(account.id, job.pool, cycle.targets):
+                continue
+            if self._capacity().admission(job, account.id, cycle.estimator):
                 continue
             copy = self.placement.reach(job, account.id)
             if copy is False:

@@ -90,17 +90,19 @@ class Preparer(Component):
 
         The time is what the calls for the bundle took until one returned its reference, without
         the waits between them: Kaggle's first call uploads and returns None while Kaggle processes
-        the bundle, and a later call returns the reference.
+        the bundle, and a later call returns the reference. Calls that failed count too: an SSH
+        upload cut off keeps what it sent, and the call that resumes it sends only the rest.
         """
         self.heartbeat(stage="uploading", job_id=job.id)
         key = (job.account, bundle["digest"])
         started = time.monotonic()
-        ref = provider.ensure_bundle(bundle)
-        spent = self._spent.pop(key, 0.0) + time.monotonic() - started
-        if ref is None:
-            self._spent[key] = spent
-        else:
-            self.store.record_upload(job.account, bundle["digest"], bytes=bundle["bytes"], seconds=spent)
+        try:
+            ref = provider.ensure_bundle(bundle)
+        finally:
+            self._spent[key] = self._spent.get(key, 0.0) + time.monotonic() - started
+        if ref is not None:
+            seconds = self._spent.pop(key)
+            self.store.record_upload(job.account, bundle["digest"], bytes=bundle["bytes"], seconds=seconds)
         return ref
 
     def _preparing(self, job: JobRecord) -> bool:

@@ -178,11 +178,30 @@ def _ssh_secrets(
 # Accounts -------------------------------------------------------------------------------------
 
 
+# Given for an SSH setting, such as --gpus none, it removes the saved value.
+CLEAR = object()
+
+
+def _cleared(value: str | None):
+    return CLEAR if value is not None and value.strip().casefold() == "none" else value
+
+
+def _gpu_indexes(value: str | None):
+    """--gpus 0,2 as [0, 2]; none removes the saved list."""
+    value = _cleared(value)
+    if value is None or value is CLEAR:
+        return value
+    try:
+        return [int(part) for part in value.split(",")]
+    except ValueError:
+        raise ValueError("--gpus takes GPU indexes such as 0,2, or none") from None
+
+
 def _account_values(
     provider: str, user: str, saved: dict, *, limits: dict, ssh: dict, new_secrets: bool
 ) -> dict:
     """The account's settings: saved ones, with the options given now applied over them."""
-    ssh = {name: value for name, value in ssh.items() if value is not None}
+    ssh = {name: None if value is CLEAR else value for name, value in ssh.items() if value is not None}
     if ssh and provider != "ssh":
         flag = {"username": "login"}.get(name := next(iter(ssh)), name.replace("_", "-"))
         raise ValueError(f"--{flag} applies to SSH accounts only")
@@ -259,6 +278,20 @@ def account_add(
         float | None,
         typer.Option(help="SSH: most CPU cores a job may use, unless it sets its own; default none"),
     ] = None,
+    gpus: Annotated[
+        str | None,
+        typer.Option(
+            help="SSH: the GPUs jobs may use, by nvidia-smi index, such as 0,2; sets --gpu-limit to their "
+            "number unless given. Default: the first --gpu-limit GPUs; none removes the list"
+        ),
+    ] = None,
+    jump: Annotated[
+        str | None,
+        typer.Option(
+            help="SSH: reach the machine through this jump host, USER@HOST[:PORT], with the same key or "
+            "password; none removes it"
+        ),
+    ] = None,
     scope: Annotated[
         bool | None,
         typer.Option(
@@ -283,6 +316,9 @@ def account_add(
         "--enter-password": enter_password,
     }
     _check_secret_flags(provider, flags)
+    devices = _gpu_indexes(gpus)
+    if isinstance(devices, list) and gpu_limit is None:
+        gpu_limit = len(devices)
     secrets = (
         _kaggle_secrets(user, credentials, enter_key)
         if provider == "kaggle"
@@ -305,6 +341,8 @@ def account_add(
                 memory_limit=memory_limit,
                 core_limit=core_limit,
                 scope=scope,
+                gpus=devices,
+                jump=_cleared(jump),
             ),
             new_secrets=secrets is not None,
         )
@@ -317,7 +355,7 @@ def account_add(
     config = save_settings(ctx, accounts=lambda saved: [a.model_dump() for a in placed(saved)[1]])
     result["accounts"] = [a.id for a in config.accounts]
     if trust_new_host:
-        result["host_key"] = connect(config.account(account.id), config).trust_host()
+        result.update(connect(config.account(account.id), config).trust_host())
     output(ctx).emit(result)
 
 
@@ -365,7 +403,12 @@ def account_export(
     result = dict(file=str(path), accounts=[a.id for a in accounts])
     if defaults := {e.account.id: _credentials_source(e.account) for e in entries if not e.secrets}:
         result["without_secrets"] = defaults
-    if unknown := [e.account.id for e in entries if e.account.provider == "ssh" and not e.host_keys]:
+    unknown = [
+        e.account.id
+        for e in entries
+        if e.account.provider == "ssh" and not (e.host_keys and (e.jump_host_keys or not e.account.ssh.jump))
+    ]
+    if unknown:
         result["without_host_keys"] = unknown
     output(ctx).emit(result)
 
@@ -415,13 +458,16 @@ def account_import(
     )
     if hosts := {a.id: _trusted(a, e.host_keys) for a, e in placed if a.provider == "ssh"}:
         result["host_keys"] = hosts
+    if jumps := {a.id: _trusted(a, e.jump_host_keys, jump=True) for a, e in placed if e.jump_host_keys}:
+        result["jump_host_keys"] = jumps
     output(ctx).emit(result)
 
 
-def _trusted(account: Account, host_keys: dict) -> str:
-    """What became of an imported machine's host keys; a refusal does not stop the import."""
+def _trusted(account: Account, host_keys: dict, *, jump=False) -> str:
+    """What became of an imported machine's host keys, or its jump host's; a refusal does not stop
+    the import."""
     try:
-        return "saved" if import_host_keys(account, host_keys) else "already known"
+        return "saved" if import_host_keys(account, host_keys, jump=jump) else "already known"
     except RemoteError as error:
         return safe_message(error)
 
