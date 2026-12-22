@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from compute_runner import Account, JobSpec
 from compute_runner.bundle import bundle_payload
 from compute_runner.cli import app
+from compute_runner.models import Attempt
 from compute_runner.providers import RemoteError
 from compute_runner.providers.downloads import download_outputs
 from compute_runner.providers.kaggle import READ_TIMEOUT, KaggleProvider
@@ -241,6 +242,8 @@ def test_runtime_outputs_exclude_source_copies_but_keep_new_files(setup, tmp_pat
     ) as archive:
         archive.extractall(mount)
     script = staged_launcher(backend, job)
+    # The attempt the worker records before launching; the run's usage belongs to it.
+    job.attempts.append(Attempt(number=1, account=job.account, ref="tester/run", state="accepted"))
     working = tmp_path / "working"
     script.write_text(
         script.read_text()
@@ -276,10 +279,12 @@ def test_runtime_outputs_exclude_source_copies_but_keep_new_files(setup, tmp_pat
         JobOutputs(client.store, job),
         get=lambda url, **k: Response(urlsplit(url).path.lstrip("/")),
     )
-    assert sorted(receipts) == ["outputs/metrics.json", "project/checkpoint.bin"]
-    # KGR_OUTPUT_DIR files land in outputs/, anything else the run left behind in working/.
+    assert sorted(receipts) == ["kgr/usage.json", "outputs/metrics.json", "project/checkpoint.bin"]
+    # KGR_OUTPUT_DIR files land in outputs/, anything else the run left behind in working/, and
+    # what the run measured beside them and in the queue.
     assert (job.result_dir / "outputs/metrics.json").read_text() == "7"
     assert (job.result_dir / "working/project/checkpoint.bin").read_text() == "weights"
+    assert (job.result_dir / "usage.json").is_file() and len(client.store.usage(job.id)) == 1
     assert client.store.output_receipts(job.id) == receipts
 
 

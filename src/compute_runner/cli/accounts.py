@@ -69,8 +69,17 @@ def initialize(
             "record, as cleanup --delete would; 0 turns it off. Default off; unchanged when omitted",
         ),
     ] = None,
+    auto_continue: Annotated[
+        bool | None,
+        typer.Option(
+            "--auto-continue/--no-auto-continue",
+            help="Continue a resumable job from its checkpoint when its machine was lost after its "
+            "workload started. Default off; unchanged when omitted",
+        ),
+    ] = None,
 ):
-    """Save worker-wide settings: failover, polling, strict mode, results, dataset copies and retention."""
+    """Save worker-wide settings: failover, polling, strict mode, results, dataset copies, retention
+    and automatic continuation."""
     # "" and 0 restore these settings' defaults.
     unset = []
     if results_dir == "":
@@ -86,6 +95,7 @@ def initialize(
         results_dir=Path(results_dir).expanduser().absolute() if results_dir else None,
         transfer=transfer,
         retention_days=retention_days or None,
+        auto_continue=auto_continue,
     )
     output(ctx).emit(
         dict(
@@ -96,6 +106,7 @@ def initialize(
             results_dir=str(config.results_dir or "results/ beside each workload's code"),
             transfer=config.transfer,
             retention_days=config.retention_days,
+            auto_continue=config.auto_continue,
         )
     )
 
@@ -163,7 +174,7 @@ def _account_values(
     """The account's settings: saved ones, with the options given now applied over them."""
     ssh = {name: value for name, value in ssh.items() if value is not None}
     if ssh and provider != "ssh":
-        flag = {"username": "login"}.get(name := next(iter(ssh)), name)
+        flag = {"username": "login"}.get(name := next(iter(ssh)), name.replace("_", "-"))
         raise ValueError(f"--{flag} applies to SSH accounts only")
     changes = {name: value for name, value in limits.items() if value is not None}
     if provider == "ssh":
@@ -228,6 +239,24 @@ def account_add(
     python: Annotated[
         str | None, typer.Option(help="SSH: Python 3.9+ on the machine; default python3")
     ] = None,
+    memory_limit: Annotated[
+        str | None,
+        typer.Option(
+            help="SSH: most memory a job may use, such as 8GiB, unless it sets its own; default none"
+        ),
+    ] = None,
+    core_limit: Annotated[
+        float | None,
+        typer.Option(help="SSH: most CPU cores a job may use, unless it sets its own; default none"),
+    ] = None,
+    scope: Annotated[
+        bool | None,
+        typer.Option(
+            "--scope/--no-scope",
+            help="SSH: run each job in a systemd scope where the machine allows it, for exact figures "
+            "and limits (docs/ssh.md, Limits). Default on; unchanged when omitted",
+        ),
+    ] = None,
     trust_new_host: Annotated[
         bool,
         typer.Option("--trust-new-host", help="SSH: accept the machine's host key if it is not known yet"),
@@ -257,7 +286,16 @@ def account_add(
             user,
             default=default,
             limits=dict(cpu_limit=cpu_limit, gpu_limit=gpu_limit),
-            ssh=dict(host=host, port=port, username=login, workdir=workdir, python=python),
+            ssh=dict(
+                host=host,
+                port=port,
+                username=login,
+                workdir=workdir,
+                python=python,
+                memory_limit=memory_limit,
+                core_limit=core_limit,
+                scope=scope,
+            ),
             new_secrets=secrets is not None,
         )
 

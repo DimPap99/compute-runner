@@ -56,3 +56,22 @@ Equivalence, the check that both versions find exactly the same secrets (`tests/
 | Targeted samples | 200,000 from `random.Random(11)` (`equivalence2.py`): JWT, AWS and `KAGGLE_KEY` shapes at their length boundaries, with edge characters around them |
 | Compared | the match spans of every kind, the first kind found, and `redact_secrets` output in normal and strict mode |
 | Result | identical on all 500,000 samples and on the 20 MiB corpus |
+
+## Measurement checks in the test suite (D-3, D-9; phase 2)
+
+These are pass/fail checks, not experiments: they assert that the sampler sees what a known workload does. They run in every `pytest` run, on the machine that runs the suite; on 2026-12-22 that was the machine in "Common setup", with cgroup v2, systemd 259 and a lingering user manager, so the scope cases ran. Values are the named constants at the top of the D-3 section of `tests/test_ssh.py`; all were chosen by the assistant (no paper).
+
+| Parameter | Value | Why |
+| --- | --- | --- |
+| Sampling (`USAGE_INTERVALS`) | processes 0.2 s, GPUs 60 s, save 1 s | The supervisor ticks every 0.5 s, so processes are sampled at every tick; no GPU on the machine. Production: 5 s, 15 s, 30 s (`runtime.INTERVALS`) |
+| Memory held (`ALLOCATED_BYTES`) | 200 MiB, by a child that starts a session of its own | Far above an idle interpreter (about 10 MB); only the run's marker finds such a child |
+| Hold time (`HOLD_SECONDS`) | 2.0 s | At least three ticks, so samples see it |
+| CPU burned (`BURN_SECONDS`) | 1.0 s in each of two processes | Two processes, so CPU time must be summed over the run |
+| CPU tolerance (`CPU_TOLERANCE`) | measured within [2.0, 2.6] s | 0.6 s for three interpreter starts, the runtime and the allocation |
+| Phase tolerance (`PHASE_TOLERANCE`) | 0.01 s | Phases add up to the run time by construction, up to rounding |
+| Memory limit (`MEMORY_LIMIT`, D-9) | 150 MiB | Room for the supervisor, the runtime and the workload's interpreter |
+| Over-limit attempt (`OVER_LIMIT_BYTES`) | 600 MiB (4 × the limit) | Certain to pass the limit |
+| Core limit (`CORE_LIMIT`, D-9) | 1.5 cores | Fewer than the machine has, so the profile shows the cap |
+| Runs | one per test case; `test_d3_usage_counts_every_process_of_the_run` runs twice, with and without a scope | |
+
+Result on 2026-12-22 (full suite, 366 passed, 2 skipped: the opt-in real-SSH and live-Kaggle tests; 1 deselected: the requirements test, which needs `ensurepip`): every D-3 and D-9 check passed, in both the `cgroup` and the `proc` method.

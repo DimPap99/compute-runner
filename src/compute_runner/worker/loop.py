@@ -32,8 +32,9 @@ logger = logging.getLogger(__name__)
 class Worker:
     """The single scheduler of a state directory; its lock keeps a second one out."""
 
-    def __init__(self, config: Config, provider, store=None):
-        """provider maps an account ID to its Provider."""
+    def __init__(self, config: Config, provider, store=None, *, continue_lost=None):
+        """provider maps an account ID to its Provider; continue_lost continues a job, by ID, whose
+        run was lost, when auto_continue is on (see Client.continue_lost)."""
         self.config = config
         self.store = store or Store(config.state_dir)
         self.stop_event = threading.Event()
@@ -49,7 +50,7 @@ class Worker:
             submitter=Submitter(context),
             stop=self.stop_event,
         )
-        self.downloads = DownloadScheduler(context)
+        self.downloads = DownloadScheduler(context, continue_lost)
         self.retention = Retention(context)
 
     @property

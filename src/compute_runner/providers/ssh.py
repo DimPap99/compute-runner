@@ -150,6 +150,8 @@ def _path(ref: str) -> str:
 class SshProvider(Provider):
     # How long a stopped workload may take to exit after SIGTERM before it is killed.
     stop_grace_seconds = 20
+    # How often the supervisor samples a run and saves its usage (runtime.INTERVALS when None).
+    usage_intervals = None
 
     def __init__(self, account: Account, state_dir: Path, *, strict=False):
         _need_paramiko()
@@ -442,7 +444,7 @@ class SshProvider(Provider):
         for alias in job.spec.dataset_inputs():
             if alias not in inputs:  # Not copied, so a path on this machine.
                 inputs[alias] = dict(path=_path(job.upload_refs["input:" + alias]))
-        location = {"working_root": "working"}
+        location = {"working_root": "working", "supervised": True}
         if not snapshot["single_file"]:
             location["source_local"] = f"../../bundles/{snapshot['source']['digest']}/files"
         config = launch_config(job, self.state_dir, inputs, **location)
@@ -454,6 +456,10 @@ class SshProvider(Provider):
             timeout_seconds=job.spec.timeout_seconds,
             stop_grace_seconds=self.stop_grace_seconds,
             gpu=job.spec.gpu,
+            scope=self.settings.scope,
+            memory_limit=job.spec.memory_limit or self.settings.memory_limit,
+            core_limit=job.spec.core_limit or self.settings.core_limit,
+            usage_intervals=self.usage_intervals,
         )
         atomic_json(folder / "run.json", settings)
         return ref
@@ -490,7 +496,13 @@ class SshProvider(Provider):
         if found.get("missing") or found["state"] == "staged":
             raise RemoteError(f"No run {ref} on {self._host_key_name}", "missing", definitive=True)
         state = found["state"] if found["state"] in STATES else None
-        return dict(state=state, detail=found["state"], error=found.get("error"))
+        return dict(
+            state=state,
+            detail=found["state"],
+            error=found.get("error"),
+            cause=found.get("cause"),
+            workload_started=found.get("workload_started"),
+        )
 
     def cancel(self, ref, job_id):
         """Signal the supervisor, which stops every process of the run; polling sees the end."""
@@ -506,7 +518,7 @@ class SshProvider(Provider):
         return {"gpu": {"available_seconds": None} if self.account.gpu_limit else None, "refresh_at": None}
 
     def info(self) -> dict:
-        """Python version, home folder and GPUs on the machine."""
+        """Python version, home folder, GPUs, and whether runs get a scope of their own (linger, scope)."""
         return self._call("info")
 
     def inventory(self) -> Inventory:
@@ -526,6 +538,13 @@ class SshProvider(Provider):
             return f"Python {machine['python']} on the machine; runs need 3.9 or newer"
         if self.account.gpu_limit > len(machine["gpus"]):
             return f"gpu_limit is {self.account.gpu_limit}, but nvidia-smi lists {len(machine['gpus'])} GPUs"
+        if self.settings.scope and not machine["scope"]:
+            remedy = (
+                "'systemd-run --user --scope' fails there"
+                if machine["linger"]
+                else "your systemd manager there does not linger; run 'loginctl enable-linger' on the machine"
+            )
+            return f"Runs are measured approximately and their limits are not enforced: {remedy}"
         return None
 
     def artifacts(self) -> list[Artifact]:

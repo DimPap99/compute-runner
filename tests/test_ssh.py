@@ -127,6 +127,11 @@ def settle(client, *job_ids, seconds=60):
     raise AssertionError([(job.state, job.download_state, job.error) for job in jobs])
 
 
+def run_of(lab, job_id):
+    """The run folder of a job's latest attempt on the machine."""
+    return lab.machine.home / ".compute-runner/runs" / lab.client.get(job_id).attempts[-1].ref
+
+
 def running(client, job_id, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -191,11 +196,7 @@ def test_cancel_stops_the_whole_process_group(lab):
     )
     job = lab.client.submit(JobSpec(source=lab.project, entrypoint="sleepy.py", internet=True))
     running(lab.client, job.id)
-    run = lab.machine.home / ".compute-runner/runs" / lab.client.get(job.id).remote_ref
-    deadline = time.monotonic() + 30
-    while not (run / "working/outputs/child.pid").exists() and time.monotonic() < deadline:
-        time.sleep(0.2)
-    child = int((run / "working/outputs/child.pid").read_text())
+    child = child_of(lab, job.id)
     assert lab.client.cancel(job.id).wait_reason == "Cancellation requested on ssh:lab"
     [job] = settle(lab.client, job.id)
     assert job.state == "cancelled"
@@ -223,12 +224,15 @@ STUBBORN = (
 )
 
 
-def child_of(lab, job_id):
-    run = lab.machine.home / ".compute-runner/runs" / lab.client.get(job_id).remote_ref
-    deadline = time.monotonic() + 30
-    while not (run / "working/outputs/child.pid").exists() and time.monotonic() < deadline:
+def wait_for(path, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not path.exists() and time.monotonic() < deadline:
         time.sleep(0.2)
-    return int((run / "working/outputs/child.pid").read_text())
+    return path
+
+
+def child_of(lab, job_id):
+    return int(wait_for(run_of(lab, job_id) / "working/outputs/child.pid").read_text())
 
 
 def test_a_workload_that_ignores_sigterm_is_killed_after_the_grace_period(lab):
@@ -277,23 +281,54 @@ def test_timeouts_and_failures_are_recorded(lab):
     assert bad.state == "failed" and "exited with status 1" in bad.error
 
 
-def test_a_run_whose_machine_restarted_is_reported_failed(lab):
-    (lab.project / "sleepy.py").write_text("import time\ntime.sleep(300)\n")
-    job = lab.client.submit(JobSpec(source=lab.project, entrypoint="sleepy.py", internet=True))
-    running(lab.client, job.id)
-    run = lab.machine.home / ".compute-runner/runs" / lab.client.get(job.id).remote_ref
-    record = json.loads((run / "state.json").read_text())
-    # Kill the supervisor and its workload without letting it record anything, as a reboot would.
-    os.kill(record["pid"], signal.SIGKILL)
+def restart_machine(run):
+    """Kill a run's supervisor and its workload without letting it record anything, as a reboot would."""
+    os.kill(json.loads((run / "state.json").read_text())["pid"], signal.SIGKILL)
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
-            if os.readlink(f"/proc/{pid}/cwd") == str(run):
+            if os.readlink(f"/proc/{pid}/cwd").startswith(str(run)):
                 os.kill(int(pid), signal.SIGKILL)
         except OSError:
             pass
     time.sleep(0.5)
+
+
+def test_a_run_whose_machine_restarted_is_reported_failed(lab):
+    (lab.project / "sleepy.py").write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        "Path(os.environ['KGR_OUTPUT_DIR'], 'started').write_text('')\ntime.sleep(300)\n"
+    )
+    job = lab.client.submit(JobSpec(source=lab.project, entrypoint="sleepy.py", internet=True))
+    running(lab.client, job.id)
+    run = run_of(lab, job.id)
+    wait_for(run / "working/outputs/started")
+    restart_machine(run)
+    # Lost, after its workload started (its phase marks say so), so it is not launched again (D-10).
+    found = lab.machine.status(run.name)
+    assert found["cause"] == "lost" and found["workload_started"] is True
     [job] = settle(lab.client, job.id)
     assert job.state == "failed" and "stopped without recording a result" in job.error
+
+
+def test_d10_a_run_lost_before_its_workload_started_is_launched_again_on_the_machine(lab):
+    flag = lab.tmp / "first-attempt"
+    # The first attempt waits to be lost; the next one, seeing the flag, succeeds at once.
+    (lab.project / "once.py").write_text(
+        "import os, sys, time\nfrom pathlib import Path\n"
+        f"flag = Path({str(flag)!r})\nif flag.exists():\n    sys.exit(0)\n"
+        "flag.write_text('')\ntime.sleep(300)\n"
+    )
+    job = lab.client.submit(JobSpec(source=lab.project, entrypoint="once.py", internet=True))
+    running(lab.client, job.id)
+    run = run_of(lab, job.id)
+    wait_for(flag)
+    restart_machine(run)
+    # As if the machine went down before the workload began: its phase marks stop before it.
+    phases = run / "working/kgr/phases"
+    phases.write_text("".join(line for line in phases.read_text().splitlines(True) if "workload" not in line))
+    [job] = settle(lab.client, job.id)
+    assert job.state == "succeeded", job.error
+    assert [(a.state, a.cause) for a in job.attempts] == [("lost", "lost"), ("accepted", None)]
 
 
 def test_gpu_jobs_get_their_own_device_and_wait_when_all_are_busy(lab):
@@ -442,6 +477,7 @@ def test_a_run_whose_supervisor_never_started_is_reported_failed(lab):
     os.utime(run / "started", (old, old))
     found = lab.machine.status("kgr-x-a1")
     assert found["state"] == "failed" and "never started" in found["error"]
+    assert found["cause"] == "lost" and found["workload_started"] is False
 
 
 def test_ssh_accounts_refuse_what_they_cannot_honour(lab):
@@ -650,6 +686,43 @@ def test_sftp_failures_of_the_helper_upload_are_remote_errors(lab, monkeypatch):
         lab.machine.info()
 
 
+def test_d3_a_failure_to_measure_never_stops_a_run_or_loses_its_result(tmp_path, monkeypatch, capsys):
+    run = tmp_path / "run"
+    (run / "working").mkdir(parents=True)
+    # Long enough for the supervisor's watch loop to try measuring at least once.
+    (run / "work.py").write_text("import time\ntime.sleep(1)\n")
+    settings = dict(kind="script", code_file="work.py", requirements=False, timeout_seconds=30, gpu=False)
+    (run / "run.json").write_text(json.dumps(settings))
+
+    def broken(self):
+        raise RuntimeError("no /proc here")
+
+    monkeypatch.setattr(ssh_remote.Usage, "tick", broken)
+    monkeypatch.setattr(ssh_remote.signal, "signal", lambda *_: None)  # Leave pytest's handlers alone.
+    outcome = ssh_remote.Supervisor(run, {}, False).supervise()
+    assert outcome["state"] == "succeeded" and outcome["cause"] is None
+    assert "KGR measurement stopped: RuntimeError: no /proc here" in capsys.readouterr().out
+    assert json.loads((run / "state.json").read_text())["state"] == "succeeded"
+
+
+def test_d10_a_lost_run_whose_processes_still_run_is_not_known_to_be_unstarted(tmp_path):
+    run = tmp_path / "run"
+    (run / "started").mkdir(parents=True)
+    marker = "kgr-x-a1-1-1"
+    # Its supervisor died alone (pid 0 is never a supervisor), and a process of the run lives on.
+    (run / "state.json").write_text(json.dumps({"state": "running", "pid": 0, "marker": marker}))
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], env={**os.environ, ssh_remote.MARKER: marker}
+    )
+    try:
+        found = ssh_remote.status(str(run))
+        assert found["cause"] == "lost" and found["workload_started"] is None
+    finally:
+        orphan.kill()
+        orphan.wait()
+    assert ssh_remote.status(str(run))["workload_started"] is False
+
+
 def test_a_supervisor_that_records_its_result_as_status_reads_is_not_a_failure(tmp_path, monkeypatch):
     run = tmp_path / "run"
     (run / "started").mkdir(parents=True)
@@ -660,7 +733,8 @@ def test_a_supervisor_that_records_its_result_as_status_reads_is_not_a_failure(t
         return False
 
     monkeypatch.setattr(ssh_remote, "_alive", finished_meanwhile)
-    assert ssh_remote.status(str(run)) == {"state": "succeeded", "error": None}
+    expected = {"state": "succeeded", "error": None, "cause": None, "workload_started": None}
+    assert ssh_remote.status(str(run)) == expected
     monkeypatch.setattr(ssh_remote, "_alive", lambda pid: True)
     signals = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(pid))
@@ -774,3 +848,112 @@ def test_run_folders_and_bundles_are_listed_and_removed_but_never_while_running(
     assert lab.machine.artifacts() == []
     with pytest.raises(RemoteError, match="Not a run"):
         lab.machine.delete_artifact(Artifact("run", "../bundles"))
+
+
+# D-3 and D-9 measurement tests. Small figures keep each run to a few seconds. The supervisor ticks
+# every 0.5 s, so it samples that often whatever USAGE_INTERVALS says.
+USAGE_INTERVALS = {"process": 0.2, "gpu": 60, "save": 1}  # A process sample at every tick; no GPU here.
+ALLOCATED_BYTES = 200 * 2**20  # Held by a child process: far above an idle interpreter's ~10 MB.
+HOLD_SECONDS = 2.0  # How long it is held: at least three ticks, so samples see it.
+BURN_SECONDS = 1.0  # CPU time each of two processes burns.
+# CPU seconds measured beyond 2 * BURN_SECONDS: three interpreter starts, the runtime, the allocation.
+CPU_TOLERANCE = 0.6
+PHASE_TOLERANCE = 0.01  # Seconds; phases add up to the run time by construction, up to rounding.
+MEMORY_LIMIT = 150 * 2**20  # Room for the supervisor, the runtime and the workload's interpreter.
+OVER_LIMIT_BYTES = 4 * MEMORY_LIMIT  # What the workload over its limit tries to hold.
+CORE_LIMIT = 1.5  # Fewer cores than this machine has, so the run's profile shows the cap.
+
+SCOPES = ssh_remote.run_scope({"scope": True}) is not None
+needs_scope = pytest.mark.skipif(not SCOPES, reason="systemd-run --user --scope is unusable here")
+
+# A project whose workload burns CPU in two processes while a child holds memory. The child starts
+# a session of its own, as a notebook's kernel does, so only the run's marker finds it.
+SPREAD = {
+    "burn.py": (
+        "import time\n\n\ndef burn(seconds):\n    end = time.process_time() + seconds\n"
+        "    while time.process_time() < end:\n        pass\n"
+    ),
+    "hold.py": (
+        f"import time\nfrom burn import burn\n\ndata = b'x' * {ALLOCATED_BYTES}\n"
+        f"burn({BURN_SECONDS})\ntime.sleep({HOLD_SECONDS})\n"
+    ),
+    "spread.py": (
+        "import subprocess, sys\nfrom burn import burn\n\n"
+        "child = subprocess.Popen([sys.executable, 'hold.py'], start_new_session=True)\n"
+        f"burn({BURN_SECONDS})\nsys.exit(child.wait())\n"
+    ),
+}
+
+
+def usage_of(lab, job_id):
+    return json.loads((run_of(lab, job_id) / "working/kgr/usage.json").read_text())
+
+
+@pytest.mark.parametrize("scope", [pytest.param(True, marks=needs_scope), False], ids=["scope", "plain"])
+def test_d3_usage_counts_every_process_of_the_run(lab, scope):
+    lab.machine.usage_intervals = USAGE_INTERVALS
+    lab.machine.settings = lab.machine.settings.model_copy(update={"scope": scope})
+    for name, code in SPREAD.items():
+        (lab.project / name).write_text(code)
+    [job] = settle(
+        lab.client, lab.client.submit(JobSpec(source=lab.project, entrypoint="spread.py", internet=True)).id
+    )
+    usage = usage_of(lab, job.id)
+    assert job.state == "succeeded", job.error
+    assert usage["final"] and usage["method"] == ("cgroup" if scope else "proc")
+    assert usage["memory_peak_bytes"] >= ALLOCATED_BYTES
+    assert 2 * BURN_SECONDS <= usage["cpu_seconds"] <= 2 * BURN_SECONDS + CPU_TOLERANCE, usage["cpu_seconds"]
+    assert set(usage["phases"]) == {"start", "restore", "workload"} and usage["workload_started"]
+    assert abs(sum(usage["phases"].values()) - usage["seconds"]) <= PHASE_TOLERANCE
+    # Exact kernel counts only from the run's own scope; no limit was asked for, so none is enforced.
+    assert (usage["oom_kills"], usage["charged_peak_bytes"] is None) == (
+        (0, False) if scope else (None, True)
+    )
+    assert usage["limits"] == {"memory_bytes": None, "cores": None, "enforced": False}
+    assert json.loads((run_of(lab, job.id) / "state.json").read_text())["scope"] is scope
+
+
+def test_d3_usage_survives_a_workload_that_crashes(lab):
+    lab.machine.usage_intervals = USAGE_INTERVALS
+    (lab.project / "crash.py").write_text(
+        f"import os, signal, time\ndata = b'x' * {ALLOCATED_BYTES}\ntime.sleep({HOLD_SECONDS})\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    [job] = settle(
+        lab.client, lab.client.submit(JobSpec(source=lab.project, entrypoint="crash.py", internet=True)).id
+    )
+    usage = usage_of(lab, job.id)
+    assert job.state == "failed" and usage["final"] and usage["memory_peak_bytes"] >= ALLOCATED_BYTES
+    found = lab.machine.status(run_of(lab, job.id).name)
+    assert found["cause"] == "workload" and found["workload_started"] is True
+
+
+@needs_scope
+def test_d9_a_job_over_its_memory_limit_ends_out_of_memory(lab):
+    lab.machine.usage_intervals = USAGE_INTERVALS
+    (lab.project / "greedy.py").write_text(f"data = b'x' * {OVER_LIMIT_BYTES}\n")
+    spec = JobSpec(
+        source=lab.project,
+        entrypoint="greedy.py",
+        internet=True,
+        memory_limit=MEMORY_LIMIT,
+        core_limit=CORE_LIMIT,
+    )
+    [job] = settle(lab.client, lab.client.submit(spec).id)
+    usage = usage_of(lab, job.id)
+    assert job.state == "failed" and lab.machine.status(run_of(lab, job.id).name)["cause"] == "out_of_memory"
+    assert usage["final"] and usage["oom_kills"] >= 1
+    assert usage["limits"] == {"memory_bytes": MEMORY_LIMIT, "cores": CORE_LIMIT, "enforced": True}
+    # The scope's own limits, read back from its cgroup.
+    cores = min(CORE_LIMIT, len(os.sched_getaffinity(0)))
+    assert usage["machine"]["memory_bytes"] == MEMORY_LIMIT and usage["machine"]["cores"] == cores
+
+
+def test_doctor_warns_when_runs_cannot_have_a_scope_of_their_own(lab):
+    machine = {"python": "3.12.3", "gpus": ["A", "B"], "linger": False, "scope": False}
+    assert "loginctl enable-linger" in lab.machine._setup_warning(machine)
+    assert "'systemd-run --user --scope' fails" in lab.machine._setup_warning({**machine, "linger": True})
+    lab.machine.settings = lab.machine.settings.model_copy(update={"scope": False})
+    assert lab.machine._setup_warning(machine) is None
+    found = lab.machine.info()
+    assert found["linger"] in {True, False} and found["scope"] is SCOPES

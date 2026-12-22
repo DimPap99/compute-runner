@@ -17,7 +17,7 @@ from pathlib import Path
 from .bundle import bundle_manifest
 from .models import Config, JobRecord, JobSpec
 from .paths import experiment_folder, run_number
-from .runtime import file_digest, safe_relative
+from .runtime import USAGE_FILE, USAGE_FOLDER, failure_cause, file_digest, safe_relative
 from .security import redact_secrets
 from .store import atomic_json, atomic_write
 
@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 RUN_RECORD = "job.json"
 # The run's log, beside its outputs.
 RUN_LOG = "run.log"
+# What the run measured about itself (runtime.USAGE_FILE), beside its outputs.
+RUN_USAGE = "usage.json"
 INDEX = "runs.md"
 
 
@@ -66,8 +68,10 @@ class OutputSink:
 
     Remote names are relative to the run's working directory. What the workload wrote to
     KGR_OUTPUT_DIR (outputs/NAME) lands in ROOT/outputs/NAME, anything else it left there in
-    ROOT/working/NAME, and the log in ROOT/run.log. receipts holds files already saved and
-    verified, so an interrupted collection resumes; this base class keeps them in memory.
+    ROOT/working/NAME, and the log in ROOT/run.log. The run's usage record lands in
+    ROOT/usage.json whatever the patterns say; the runtime's other files are left. receipts holds
+    files already saved and verified, so an interrupted collection resumes; this base class keeps
+    them in memory.
     """
 
     def __init__(self, root: Path, *, patterns=None, skip=None, strict=False):
@@ -81,7 +85,9 @@ class OutputSink:
     def target(self, name: str) -> Path | None:
         """The file to write for a remote output, or None to leave it: filtered or already saved."""
         name = safe_relative(name)
-        if self.skip is not None and self.skip(name):
+        if name == USAGE_FILE:
+            return self._unsaved(name, self.root / RUN_USAGE)
+        if name.startswith(USAGE_FOLDER + "/") or (self.skip is not None and self.skip(name)):
             return None
         if self.patterns is not None and not any(fnmatch.fnmatchcase(name, p) for p in self.patterns):
             return None
@@ -90,6 +96,10 @@ class OutputSink:
         target = self.root / relative
         if not target.resolve().is_relative_to(folder.resolve()):
             raise ValueError("Output resolves outside the destination")
+        return self._unsaved(name, target)
+
+    def _unsaved(self, name: str, target: Path) -> Path | None:
+        """target, or None when its receipt shows it already saved there unchanged."""
         receipt = self.receipts.get(name)
         if receipt and target.is_file() and file_digest(target) == receipt["sha256"]:
             return None
@@ -121,8 +131,26 @@ class JobOutputs(OutputSink):
         return "outputs/" + name if self.job.run is None else super().place(name)
 
     def saved(self, name, target, sha256):
+        if name == USAGE_FILE:  # Before its receipt, so a failure here fetches it again.
+            self._record_usage(target)
         super().saved(name, target, sha256)
         self.store.record_output(self.job.id, name, **self.receipts[name])
+
+    def _record_usage(self, path: Path) -> None:
+        """Keep the run's usage in the queue. A failed run's provisional cause, workload (Kaggle
+        reports no cause), becomes the one its usage shows (runtime.failure_cause)."""
+        try:
+            usage = json.loads(path.read_text())
+        except (OSError, ValueError):
+            usage = None
+        if not isinstance(usage, dict):
+            logger.warning("%s is not a usage record; its figures are not kept", path)
+            return
+        attempt = self.job.attempts[-1]
+        if self.job.state == "failed" and attempt.cause == "workload":
+            attempt.cause = failure_cause(usage)
+            self.job = self.store.update(self.job.id, attempts=self.job.attempts)
+        self.store.record_usage(self.job, attempt.number, usage)
 
 
 def listed_outputs(job: JobRecord):
@@ -162,8 +190,11 @@ def _time(value):
     return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds") if value else None
 
 
-def run_record(job: JobRecord) -> dict:
-    """job.json: what the run is, how it was started, and where it stands."""
+def run_record(job: JobRecord, usage: list[dict] = ()) -> dict:
+    """job.json: what the run is, how it was started, where it stands, and why an attempt ended.
+
+    usage holds what its attempts measured, as Store.usage reads it.
+    """
     spec = job.spec
     value = dict(
         job_id=job.id,
@@ -203,8 +234,10 @@ def run_record(job: JobRecord) -> dict:
         download_error=job.download_error,
         attempts=[
             dict(number=a.number, account=a.account, url=a.url, state=a.state, started_at=_time(a.started_at))
+            | ({"cause": a.cause} if a.cause else {})
             for a in job.attempts
         ],
+        usage=list(usage),
     )
     return {key: item for key, item in value.items() if item not in (None, {}, [])}
 
@@ -290,7 +323,7 @@ def publish(store) -> None:
                 continue
             folders.add(job.result_dir.parent)
             try:
-                atomic_json(job.result_dir / RUN_RECORD, run_record(job))
+                atomic_json(job.result_dir / RUN_RECORD, run_record(job, store.usage(job.id)))
             except OSError as error:
                 logger.warning("Could not write %s: %s", job.result_dir / RUN_RECORD, error)
         if not more:

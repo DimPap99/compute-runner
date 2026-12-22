@@ -99,6 +99,32 @@ def test_settings_and_account_limits_persist(tmp_path, monkeypatch):
     assert isinstance(result.exception, ValueError) and "failover" in str(result.exception)
 
 
+def test_limits_and_auto_continue_reach_jobs_accounts_and_settings_from_the_command_line(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
+    runner = CliRunner()
+    assert runner.invoke(app, ["account", "add", "kaggle", "tester"]).exit_code == 0
+    ssh = ["account", "add", "ssh", "lab", "--host", "h", "--login", "me"]
+    added = runner.invoke(app, [*ssh, "--memory-limit", "4GiB", "--core-limit", "2", "--no-scope"])
+    assert added.exit_code == 0, added.output
+    saved = Client().config.account("ssh:lab").ssh
+    assert (saved.memory_limit, saved.core_limit, saved.scope) == (4 * 2**30, 2.0, False)
+    refused = runner.invoke(app, ["account", "add", "kaggle", "tester", "--memory-limit", "1GiB"])
+    assert "--memory-limit applies to SSH accounts only" in str(refused.exception)
+    script = tmp_path / "hello.py"
+    script.write_text("print(42)")
+    result = runner.invoke(
+        app, ["--json", "submit", str(script), "--memory-limit", "8GiB", "--core-limit", "1.5"]
+    )
+    assert result.exit_code == 0, result.output
+    spec = json.loads(result.output)[0]["spec"]
+    assert (spec["memory_limit"], spec["core_limit"]) == (8 * 2**30, 1.5)
+    assert runner.invoke(app, ["init", "--auto-continue"]).exit_code == 0
+    assert Client().config.auto_continue is True
+
+
 def test_service_escapes_paths_and_uses_venv(setup):
     client, _, _ = setup
     unit = unit_text(client.config, python="/some path/with%percent/python")

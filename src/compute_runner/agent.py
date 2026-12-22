@@ -33,6 +33,8 @@ def summary(job):
     for key, item in {
         "params": job.spec.params,
         "reason": short(job.wait_reason),
+        # Why the latest run ended, when it did not succeed (see SKILL.md, "Recovery").
+        "cause": job.attempts[-1].cause if job.attempts else None,
         "suggested_account": job.suggested_account,
         "suggested_transfer": job.suggested_transfer or None,
         "error": short(job.error),
@@ -225,19 +227,34 @@ class AgentClient:
         )
 
     def runtime(self, job_id):
-        """The resources the provider saved for a submitted job's run, beside what the job asked for."""
+        """What a job asked for, what its runs measured, and the resources the provider saved for
+        its submitted run, where the provider keeps them (Kaggle).
+
+        usage lists each downloaded attempt's figures from the queue (local): seconds of the
+        workload and of the setup before it, CPU seconds, peak memory and GPU memory in bytes,
+        the measurement method, the limits that applied, and the machine.
+        """
         job = self.client.get(self.client.store.resolve_id(job_id))
-        if not job.remote_ref:
-            raise ValueError("Runtime diagnostics require a submitted job")
-        saved = self.client.provider(job.attempts[-1].account).runtime(job.remote_ref)
-        return dict(
+        limits = dict(memory_limit=job.spec.memory_limit, core_limit=job.spec.core_limit)
+        value = dict(
             schema_version=1,
             job_id=job.id,
             account=job.account,
             ref=job.remote_ref,
-            requested=dict(gpu=job.spec.gpu, accelerator=job.spec.accelerator),
-            **saved,
-            note="Saved provider metadata; CUDA must also be confirmed inside the workload.",
+            requested=dict(gpu=job.spec.gpu, accelerator=job.spec.accelerator)
+            | {key: item for key, item in limits.items() if item is not None},
+            usage=self.client.store.usage(job.id),
+        )
+        if not job.remote_ref:
+            return value
+        try:
+            saved = self.client.provider(job.attempts[-1].account).runtime(job.remote_ref)
+        except ValueError:  # The provider keeps no such record (see Provider.runtime).
+            return value
+        return (
+            value
+            | saved
+            | dict(note="Saved provider metadata; CUDA must also be confirmed inside the workload.")
         )
 
     def inputs(self, job_id):

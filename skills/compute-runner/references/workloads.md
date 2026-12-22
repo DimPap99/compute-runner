@@ -1,6 +1,6 @@
 # Workload files
 
-Most workloads need no file: `agent submit` takes `--name`, `--entrypoint` or `--module`, `--param`, `--input ALIAS=VALUE`, `--requirements`, `--gpu`, `--internet`, `--timeout` and `--arg`. Use a YAML for several jobs in one batch or for fields without a flag (`exclude`, `output_patterns`, `env`, `results_dir`, `auto_download`). It is a new file in the user's project, so write it only after the user agrees.
+Most workloads need no file: `agent submit` takes `--name`, `--entrypoint` or `--module`, `--param`, `--input ALIAS=VALUE`, `--requirements`, `--gpu`, `--internet`, `--timeout`, `--memory-limit`, `--core-limit` and `--arg`. Use a YAML for several jobs in one batch or for fields without a flag (`exclude`, `output_patterns`, `env`, `results_dir`, `auto_download`). It is a new file in the user's project, so write it only after the user agrees.
 
 YAML accepts one job mapping or a `jobs:` list. Source and input paths are relative to the YAML file (`~` is expanded); entrypoint and requirements paths are relative to the source folder.
 

@@ -38,7 +38,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - the measurement method, so estimates know how exact each figure is.
   Samples: processes every 5 s, GPUs every 15 s. The summary file `.kgr/usage.json` in the working folder is rewritten every 30 s and at exit, and the worker downloads it with the outputs.
 - Consequences: D-4 stores the summary; D-5 and D-6 use it; D-9's limits come with the same scope. Durations are never computed across two machines' clocks (own knowledge: clocks of different machines drift).
-- Check: a workload that allocates a known amount in a child process and burns CPU in two processes reports a peak at least that large and CPU seconds within tolerance, and its phases add up to its run time (`test_d3_usage_counts_every_process_of_the_run`, `test_d3_usage_survives_a_workload_that_crashes`).
+- Check: a workload that allocates a known amount in a child process and burns CPU in two processes reports a peak at least that large and CPU seconds within tolerance, and its phases add up to its run time, with and without a scope (`test_d3_usage_counts_every_process_of_the_run`, `test_d3_usage_survives_a_workload_that_crashes`, `test_d3_a_failure_to_measure_never_stops_a_run_or_loses_its_result`; the sampler's parts in `tests/test_usage.py`, `test_d3_*`). Parameters: `docs/measurements.md`, "Measurement checks in the test suite".
 
 ## D-4: Data model: usage history, machine profiles and bundle manifests in their own tables (schema 5) (2026-12-22)
 - Question: where statistics live, and how the audit's storage findings change the store.
@@ -54,7 +54,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - The config file saves only the settings the user set.
   - The full sample series goes to the run folder as `usage.json`, downsampled to at most 720 points, not into the database.
 - Consequences: a migration from schema 4 moves file lists into `bundles`; older versions refuse schema 5, as they refuse any newer schema (`store.py:158`).
-- Check: a schema-4 queue opens as schema 5 with its jobs intact, without file lists or receipt paths, and with the worker's index in use; records with retired or unknown fields load while code changes stay strict; config saves only what was set; usage rows survive the cleanup of their job records (phase 2). Tests: `test_d4_opening_a_schema_4_queue_takes_file_lists_and_receipt_paths_out`, `test_d4_records_with_retired_or_unknown_fields_still_load`, `test_d4_config_saves_only_settings_the_user_set`, `test_d4_usage_rows_survive_job_record_cleanup`.
+- Check: a schema-4 queue opens as schema 5 with its jobs intact, without file lists or receipt paths, and with the worker's index in use; records with retired or unknown fields load while code changes stay strict; config saves only what was set; usage rows survive the cleanup of their job records (phase 2). Tests: `test_d4_opening_a_schema_4_queue_takes_file_lists_and_receipt_paths_out`, `test_d4_records_with_retired_or_unknown_fields_still_load`, `test_d4_config_saves_only_settings_the_user_set`, `test_d4_usage_rows_survive_job_record_cleanup`, `test_d4_a_schema_5_queue_opens_as_6_and_a_newer_one_is_refused`.
 
 ## D-5: Estimating a job's run time and peak memory from similar earlier runs (2026-12-22)
 - Question: how to turn the usage history into an expected run time and peak memory for a job on each account.
@@ -144,7 +144,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A `lost` run whose phase marker shows the workload never started gets a new attempt automatically, at most twice, and placement may choose another account.
   - A `lost` run whose workload started fails with that cause. With the new setting `auto_continue: true` it is continued from its verified checkpoint instead, when the job is resumable.
 - Consequences: the phase markers of D-3 are the evidence. Agents see `cause` in summaries.
-- Check: `test_d10_a_run_lost_before_its_workload_started_is_retried_once_elsewhere`, `test_d10_a_run_lost_after_its_workload_started_fails_with_cause_lost`, `test_d10_auto_continue_resumes_only_resumable_jobs`.
+- Check: `test_d10_a_run_lost_before_its_workload_started_is_launched_again` (fake provider; a third loss fails), `test_d10_a_run_lost_before_its_workload_started_is_launched_again_on_the_machine` (the SSH helper and worker), `test_d10_a_relaunched_job_does_not_return_to_an_account_that_lost_its_run`, `test_d10_a_run_lost_after_its_workload_started_fails_with_cause_lost`, `test_d10_a_lost_run_whose_processes_still_run_is_not_known_to_be_unstarted`, `test_d10_auto_continue_resumes_only_resumable_jobs`, `test_d10_a_failed_runs_cause_comes_from_its_usage_where_the_provider_gives_none`, `test_d10_failure_causes_follow_one_rule`.
 
 ## D-11: SSH transfers and remote storage: resumable uploads, shared environments, a jump host (2026-12-22)
 - Question: how uploads survive unstable links (G7), how runs share installs (G8), how to reach machines behind a bastion (G1), and the audit's remote findings.
@@ -248,3 +248,40 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   `retry` and `continue` rebuild it from the run folder. A rebuild that does not match the kept manifest is refused.
 - **D-13, worker writes.** The check `test_d13_an_idle_worker_writes_no_state_files` became `test_d13_an_idle_worker_cycle_writes_only_its_heartbeat`, because `worker.json` carries the heartbeat that `health` and `wait` read.
 
+## Changes made while building phase 2 (2026-12-22)
+Facts checked on the build machine (Ubuntu, systemd 259, cgroup v2, the owner's user manager lingers), which turn parts of D-3's own knowledge into observations: `systemd-run --user --scope` makes a scope without root; its cgroup holds `memory.peak`, `memory.events`, `memory.stat`, `cpu.stat` and the limits asked for (`memory.max`, `cpu.max`); a process over `MemoryMax` with `MemorySwapMax=0` is killed; with `--collect` the scope and its files are gone as soon as its last process exits; `systemd-run` executes the command in its own process, so the PID stays. Not observed: a real non-interactive SSH login using the scope (D-14 will run it), systemd older than 253, and real Kaggle and real GPUs.
+
+- **D-3, where the scope sits.**
+  - Planned: the workload in a scope.
+  - Built: the supervisor starts inside the scope and the workload is its child.
+  - Why: a scope disappears with its last process, so a supervisor outside it could not read the final counts.
+  - Consequences: the supervisor (tens of MB) counts inside the run's memory limit, and its own CPU time is subtracted from the scope's.
+  - The scope gets `OOMPolicy=continue`: without it, this machine's default policy (`DefaultOOMPolicy=stop`) stopped the whole scope after a kill, and the run was recorded as `cancelled`.
+  - `start` probes the scope with the run's own options first. When the probe fails, the run starts without a scope and its record says no limit was enforced.
+- **D-3, what peak memory means.**
+  - Planned: the Pss sum, or cgroup `memory.peak`.
+  - Built: always the sampled Pss sum of the run's processes. `memory.peak` is kept apart as `charged_peak_bytes`.
+  - Why: `memory.peak` also charges the page cache of files the run read (Linux cgroup-v2 documentation; own knowledge, not tested here), which a machine can reclaim.
+  - Consequence: one meaning on every machine and method, at the cost of missing peaks shorter than the 5-second sampling.
+- **D-3, files.** The run records `kgr/phases` and `kgr/usage.json`, not `.kgr/`. Nothing shows whether Kaggle keeps hidden folders among outputs; in the owner's history no Kaggle output was ever a hidden file. The run folder gets `usage.json`.
+- **D-3, phases.** The phases are `start` (before the first mark: interpreter or notebook kernel), `install` (venv creation by the supervisor, requirements by the runtime), `restore` and `workload`.
+- **D-3, machine profile.** The profile is the run's view of the machine: cores and memory within its cgroup's limits, and the GPUs it can see. One machine can therefore have several `machines` rows, for example a CPU job's and a GPU job's, or a job with a `core_limit`. Phase 3 groups by account and CPU model where it needs the machine itself.
+- **D-3, robustness.** A failure to measure never stops supervising or loses the result: the run's log notes it and the run goes unmeasured.
+- **D-3, Kaggle.** The runtime measures the whole container from a daemon thread and saves its final record at interpreter exit. A notebook killed by Kaggle keeps its last periodic save (at most 30 s old, `final: false`).
+- **D-9, names.**
+  - Planned: `memory_limit` and `cpu_limit`.
+  - Built: `memory_limit` (bytes, or a size such as `8GiB`, parsed by pydantic's `ByteSize`) and `core_limit` (cores). `cpu_limit` already means an account's number of CPU job slots.
+  - A memory limit also sets `MemorySwapMax=0`, so a job over its limit is stopped rather than swapping on a shared machine.
+  - `CPUQuota` is `core_limit × 100 %`.
+  - New account setting `scope` (default on, `account add ssh --no-scope`) to keep a machine's runs out of scopes.
+- **D-10, lost runs.**
+  - A lost-before-start attempt gets the new attempt state `lost`, which ends it as `rejected` does (`models.ENDED`). The job then queues again on the worker's existing path for a retryable rejection, with its uploads checked again on the machine. Failover never takes it back to an account that lost one of its runs.
+  - These attempt states are what makes the queue schema 6: version 5 cannot load them.
+  - The test name says "launched again" rather than "retried once elsewhere": choosing another machine is placement's work (D-6, phase 3).
+  - "Provably never started" also requires that no process of the run is left. A supervisor that died alone leaves its run going, unwatched, and it could still start the workload. Then the evidence counts as unknown, and the job fails with cause `lost` instead of launching a second copy.
+- **D-10, causes on Kaggle.** Kaggle reports no cause. A failed Kaggle run is `workload` until its usage record arrives with its outputs; then `runtime.failure_cause` (the rule the SSH supervisor uses) makes it `setup` or `out_of_memory` where the record shows that.
+- **D-10, auto_continue.**
+  - It continues a lost job once its outputs are downloaded, under the request key `auto-continue:JOB`, so a repeat replays the first continuation.
+  - A job that was itself continued is continued only from a checkpoint whose SHA-256 differs from the one it got.
+  - Known gap: if the worker stops between saving such a job's outputs and continuing it, the job is not continued automatically; `continue` still works by hand.
+- **D-4, usage reaches the queue with the outputs.** The sink always fetches `kgr/usage.json`, whatever `output_patterns` say. A job with `auto_download: false` gets its usage row when its outputs are downloaded.

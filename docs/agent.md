@@ -14,6 +14,7 @@ compute-runner agent changes --batch BATCH_ID --after 0
 compute-runner agent logs JOB_ID --tail 50 --max-bytes 8192
 compute-runner agent wait --batch BATCH_ID --timeout 300
 compute-runner agent outputs JOB_ID
+compute-runner agent runtime JOB_ID
 compute-runner agent continue JOB_ID --request-key continue-1
 compute-runner agent accounts
 compute-runner agent running --resource gpu
@@ -81,6 +82,7 @@ Each job summary contains:
 | `params` | The job's parameters |
 | `url` | Provider URL of the run, when an attempt exists |
 | `reason`, `error`, `download_error` | Available diagnostic messages, limited to 400 characters each |
+| `cause` | Why the latest run ended without success: `workload`, `setup`, `out_of_memory`, `timeout`, `cancelled` or `lost` (see [Operations](operations.md#lost-runs)) |
 | `suggested_account` | Another account that can start a waiting job now (failover `ask`) |
 | `suggested_transfer` | Moving to `suggested_account` would copy datasets it cannot read |
 | `parent_id` | Original job ID for a retry |
@@ -135,7 +137,15 @@ compute-runner agent outputs JOB_ID
 compute-runner agent outputs JOB_ID --limit 100 --offset 100
 ```
 
-`outputs` lists downloaded files without reading them. The response contains `root` (the run folder), `total`, `files` (each with `path` relative to `root` and `bytes`), `next_offset`, `state`, `downloads`, `outputs_ready`, and, when available, `download_error`, `log_path`, and `record_path` (`job.json`). Files written to `KGR_OUTPUT_DIR` appear as `outputs/NAME`, and other files the run left in its working directory as `working/NAME`. Read them from `root` with ordinary file tools. The listing can be partial until `outputs_ready` is true.
+`outputs` lists downloaded files without reading them. The run's `usage.json`, what it measured, sits in `root` beside them and is not listed. The response contains `root` (the run folder), `total`, `files` (each with `path` relative to `root` and `bytes`), `next_offset`, `state`, `downloads`, `outputs_ready`, and, when available, `download_error`, `log_path`, and `record_path` (`job.json`). Files written to `KGR_OUTPUT_DIR` appear as `outputs/NAME`, and other files the run left in its working directory as `working/NAME`. Read them from `root` with ordinary file tools. The listing can be partial until `outputs_ready` is true.
+
+## Measured usage
+
+```bash
+compute-runner agent runtime JOB_ID
+```
+
+`runtime` returns what a job asked for (`requested`: `gpu`, `accelerator`, and `memory_limit` in bytes and `core_limit` when set) and `usage`: one entry per downloaded attempt, read from the queue without a remote call. Each has `attempt`, `account`, `state` and `cause`; `seconds` of the workload phase and `setup_seconds` of the phases before it; `cpu_seconds`, `mean_cores` and `peak_cores`; `memory_peak` (the run's processes' summed proportional set size, sampled) and `gpu_memory_peak` (summed over its GPUs) in bytes; `charged_peak_bytes` (the cgroup's peak, which includes page cache) and `oom_kills` where a cgroup was read; `method` (`cgroup` or `proc`); `phases`, `gpus` and `limits` (with `enforced`); `final` (false when the run ended before its last save); and the `machine` profile. For a submitted Kaggle job it also returns the accelerator Kaggle saved for the notebook (`provider`) and its session status. Job summaries carry only the `cause`.
 
 ## Python access
 

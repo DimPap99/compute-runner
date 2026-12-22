@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 
 from ..logcache import downloaded_log
 from ..models import COLLECTED, JobRecord
@@ -51,10 +52,14 @@ def collect_outputs(store, provider, job_id, *, strict=False):
 
 
 class DownloadScheduler(Component):
-    """Starts output collection for finished runs, in a thread pool while the worker runs."""
+    """Starts output collection for finished runs, in a thread pool while the worker runs.
 
-    def __init__(self, context):
+    With auto_continue on, a collected job whose run was lost goes to continue_lost (D-10).
+    """
+
+    def __init__(self, context, continue_lost: Callable[[str], object] | None = None):
         super().__init__(context)
+        self.continue_lost = continue_lost
         self.pool = None
         self.running = {}
 
@@ -83,6 +88,23 @@ class DownloadScheduler(Component):
 
     def _collect(self, job_id: str) -> None:
         try:
-            collect_outputs(self.store, self.provider, job_id, strict=self.config.strict)
+            job = collect_outputs(self.store, self.provider, job_id, strict=self.config.strict)
         except Exception as error:
             logger.warning("Output collection for %s: %s", job_id, safe_message(error))
+            return
+        if self._continued(job):
+            # Errors stay here: a job that cannot be continued must not stop the cycle.
+            try:
+                self.continue_lost(job_id)
+            except Exception as error:
+                logger.warning("%s was not continued automatically: %s", job_id, safe_message(error))
+
+    def _continued(self, job: JobRecord) -> bool:
+        """Whether auto_continue applies: the job's run was lost, and its outputs are saved."""
+        return bool(
+            self.continue_lost
+            and self.config.auto_continue
+            and job.state == "failed"
+            and job.attempts[-1].cause == "lost"
+            and job.download_state == "complete"
+        )

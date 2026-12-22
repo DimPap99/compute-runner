@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from ..models import ACTIVE, PENDING, JobRecord, Pool
+from ..models import ACTIVE, ENDED, PENDING, JobRecord, Pool
 from .capacity import Capacity, Discoverer, waiting_for_capacity
 from .context import Component
 from .datasets import DatasetAccess
@@ -147,15 +147,15 @@ class Dispatcher(Component):
 
         targets caches each account's availability for this cycle. Work already preparing
         there counts, so a burst moves no more jobs than an account can start. An account
-        that rejected one of the job's launches is skipped, so a job cannot bounce between
-        two full accounts.
+        that rejected one of the job's launches, or lost one of its runs, is skipped, so a job
+        cannot bounce between two full or failing accounts.
         """
-        rejected = {attempt.account for attempt in job.attempts if attempt.state == "rejected"}
+        ended = {attempt.account for attempt in job.attempts if attempt.state in ENDED}
         fallback = None
         for account in self.config.accounts:
             if (
                 account.id == job.account
-                or account.id in rejected
+                or account.id in ended
                 or not self._available(account.id, job, targets)
             ):
                 continue

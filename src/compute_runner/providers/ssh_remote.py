@@ -9,6 +9,7 @@ runtime.py, so bundle checks are the runtime's own. Layout under the work direct
     runs/REF/                      one attempt: its launcher, run.json, run.log and state.json
     runs/REF/started               created atomically, so an attempt starts at most once
     runs/REF/working/              the runtime's working folder; outputs are downloaded from it
+    runs/REF/working/kgr/          the run's phase marks and usage record (see runtime.Usage)
 """
 
 import fcntl
@@ -25,7 +26,20 @@ from pathlib import Path
 
 # Imported on its own, as in tests; on the machine this file follows runtime.py.
 if "unpack_bundle" not in globals():
-    from compute_runner.runtime import MANIFEST, file_digest, tree_size, unpack_bundle
+    from compute_runner.runtime import (
+        MANIFEST,
+        Usage,
+        _write_json,
+        command_output,
+        failure_cause,
+        file_digest,
+        mark_phase,
+        own_cgroup,
+        read_phases,
+        tree_size,
+        unpack_bundle,
+        workload_started,
+    )
 
 STOP_GRACE_SECONDS = 20
 # How long start may take between marking a run started and recording its supervisor.
@@ -34,21 +48,6 @@ STARTING_SECONDS = 60
 MARKER = "KGR_RUN_MARKER"
 # Exit status of a command that failed for a passing reason (see __main__).
 TRANSIENT_EXIT = 3
-
-
-def _write_json(path, value, *, replace=True):
-    """Write path atomically; with replace=False, only if it does not exist yet."""
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(value))
-    if replace:
-        os.replace(temporary, path)
-        return
-    try:
-        os.link(temporary, path)
-    except FileExistsError:
-        pass
-    finally:
-        temporary.unlink()
 
 
 def _read_json(path):
@@ -141,15 +140,22 @@ def bundle_ready(target):
 
 
 def start(run, env):
-    """Start the attempt's supervisor in its own session, once; it outlives this connection."""
+    """Start the attempt's supervisor in its own session, once; it outlives this connection.
+
+    It starts in a scope of its own when the run asks for one and the machine offers it (see
+    run_scope), and then lives in it as long as the run, so it can read the scope's counts after
+    the workload ends. systemd-run executes the supervisor in its own process.
+    """
     run = Path(run)
     try:
         os.mkdir(run / "started")
     except FileExistsError:
         return {"started": False}
+    scope = run_scope(_read_json(run / "run.json") or {})
+    arguments = json.dumps({"run": str(run), "env": env, "scope": scope is not None})
     with open(run / "run.log", "ab") as log:
         process = subprocess.Popen(
-            [sys.executable, __file__, "supervise", json.dumps({"run": str(run), "env": env})],
+            [*(scope or []), sys.executable, __file__, "supervise", arguments],
             cwd=run,
             stdin=subprocess.DEVNULL,
             stdout=log,
@@ -159,16 +165,46 @@ def start(run, env):
         )
     # Recorded now, so status and runs() see the run at once. The supervisor writes the same
     # record when it starts; this one never replaces what it wrote, even its final state.
-    _write_json(run / "state.json", _running(process.pid, env), replace=False)
+    _write_json(run / "state.json", _running(process.pid, env, scope is not None), replace=False)
     return {"started": True, "pid": process.pid}
 
 
-def _running(pid, env):
-    return {"state": "running", "pid": pid, "started_at": time.time(), "gpu": env.get("CUDA_VISIBLE_DEVICES")}
+def run_scope(settings):
+    """The systemd-run command that starts a run in a transient scope with its limits, or None.
+
+    None unless the run asks for a scope, the user's manager lingers (so the scope outlives the
+    login that started it) and a probe with the same options succeeds, so that a scope that cannot
+    be made never stops a run from starting. OOMPolicy=continue keeps the supervisor running when
+    the kernel kills a process of the run; scopes gained the option in systemd 253, so older
+    managers are probed without it.
+    """
+    if not settings.get("scope") or not _lingers():
+        return None
+    limits = []
+    if settings.get("memory_limit"):
+        limits += ["-p", f"MemoryMax={settings['memory_limit']}", "-p", "MemorySwapMax=0"]
+    if settings.get("core_limit"):
+        limits += ["-p", f"CPUQuota={max(1, round(settings['core_limit'] * 100))}%"]
+    for policy in (["-p", "OOMPolicy=continue"], []):
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--collect", *policy, *limits, "--"]
+        if command_output([*command, "true"]) is not None:
+            return command
+    return None
 
 
-def supervise(run, env):
-    return Supervisor(run, env).supervise()
+def _lingers():
+    """Whether this user's systemd manager outlives their logins (loginctl enable-linger)."""
+    found = command_output(["loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value"])
+    return (found or "").strip() == "yes"
+
+
+def _running(pid, env, scope):
+    gpu = env.get("CUDA_VISIBLE_DEVICES")
+    return {"state": "running", "pid": pid, "started_at": time.time(), "gpu": gpu, "scope": scope}
+
+
+def supervise(run, env, scope=False):
+    return Supervisor(run, env, scope).supervise()
 
 
 class Supervisor:
@@ -178,29 +214,51 @@ class Supervisor:
     after STOP_GRACE_SECONDS; so does a workload that exits and leaves processes behind. The
     result is recorded only once they are all gone, so a GPU stays counted until it is free.
     The cancel file is watched too, so a cancel that arrives before the SIGTERM handler exists
-    is not lost.
+    is not lost. A Usage measures the run all along; in a scope (see start), the scope's cgroup
+    is the run's. Measuring never stops supervising: after a failure, which the run's log notes,
+    the run goes unmeasured.
     """
 
-    def __init__(self, run, env):
+    def __init__(self, run, env, scope):
         self.run = Path(run)
+        self.root = self.run / "working"  # The runtime's working root: phase marks and usage record.
         self.env = env
+        self.scope = scope
         self.settings = json.loads((self.run / "run.json").read_text())
         self.marker = f"{self.run.name}-{os.getpid()}-{time.time_ns()}"
         self.stop_at = None  # When a stop was requested, on the monotonic clock.
         self.child = None
+        self.timed_out = False
         self.outcome = {"state": "failed", "exit_code": None, "error": None}
+        memory, cores = self.settings.get("memory_limit"), self.settings.get("core_limit")
+        self.measuring = True
+        self.usage = self._measure(
+            lambda: Usage(
+                self.root,
+                self._processes,
+                cgroup=own_cgroup() if scope else None,
+                gpus=env.get("CUDA_VISIBLE_DEVICES"),
+                limits={"memory_bytes": memory, "cores": cores, "enforced": scope and bool(memory or cores)},
+                intervals=self.settings.get("usage_intervals"),
+            )
+        )
 
     def supervise(self):
         signal.signal(signal.SIGTERM, self._terminate)
         signal.signal(signal.SIGINT, self._terminate)
         # supervised: from now on SIGTERM stops the run; before, it would kill this process unrecorded.
-        record = {**_running(os.getpid(), self.env), "supervised": True}
+        # marker: should this process die, status still finds the run's processes (see _lost).
+        record = {**_running(os.getpid(), self.env, self.scope), "supervised": True, "marker": self.marker}
         _write_json(self.run / "state.json", record)
         try:
             self._run_workload()
             self._conclude()
         except Exception as error:  # Recorded rather than lost: nobody is attached to this process.
             self.outcome["error"] = f"{type(error).__name__}: {error}"
+        usage = self._measure(lambda: self.usage.finish()) or {
+            "workload_started": workload_started(read_phases(self.root))
+        }
+        self.outcome.update(cause=self._cause(usage), workload_started=usage["workload_started"])
         _write_json(self.run / "state.json", {**record, **self.outcome, "finished_at": time.time()})
         return self.outcome
 
@@ -213,10 +271,34 @@ class Supervisor:
         self._watch()
         self.outcome["exit_code"] = self.child.returncode
 
+    def _measure(self, step):
+        """step(), or None once measuring has failed: a run is never stopped or lost for it."""
+        if not self.measuring:
+            return None
+        try:
+            return step()
+        except Exception as error:
+            print(f"KGR measurement stopped: {type(error).__name__}: {error}", flush=True)
+            self.measuring = False
+            return None
+
+    def _processes(self):
+        """The run's live processes (see _members); none before its workload starts."""
+        return _members(self.marker, self.child.pid) if self.child else []
+
+    def _cause(self, usage):
+        """Why the run did not succeed (see failure_cause); failing to start its workload is its setup's."""
+        if self.outcome["state"] == "succeeded":
+            return None
+        if self.outcome["state"] == "failed" and self.child is None:
+            return "setup"
+        return failure_cause(usage, timed_out=self.timed_out, cancelled=self.outcome["state"] == "cancelled")
+
     def _python(self):
         """The interpreter to run with: a virtual environment of the run when it installs requirements."""
         if not self.settings["requirements"] or self._cancelled():
             return sys.executable
+        mark_phase(self.root, "install")
         venv = self.run / "venv"
         subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)
         return str(venv / "bin" / "python")
@@ -225,7 +307,7 @@ class Supervisor:
         code = self.settings["code_file"]
         if self.settings["kind"] != "notebook":
             return [python, "-u", code]
-        output = str(self.run / "working" / "notebook.ipynb")
+        output = str(self.root / "notebook.ipynb")
         execute = [python, "-m", "nbconvert", "--to", "notebook", "--execute", code]
         return [*execute, "--output", output, "--ExecutePreprocessor.timeout=-1"]
 
@@ -234,18 +316,20 @@ class Supervisor:
         deadline = time.monotonic() + self.settings["timeout_seconds"]
         grace = self.settings.get("stop_grace_seconds", STOP_GRACE_SECONDS)
         stopping = None  # When SIGTERM went to the run's processes.
-        while self.child.poll() is None or _members(self.marker, self.child.pid):
+        while self.child.poll() is None or self._processes():
             now = time.monotonic()
             if stopping is None and self._must_stop(now, deadline):
                 stopping = self.stop_at or now
                 self._signal_all(signal.SIGTERM)
             elif stopping is not None and now - stopping >= grace:
                 self._signal_all(signal.SIGKILL)
+            self._measure(lambda: self.usage.tick())
             time.sleep(0.5)
 
     def _must_stop(self, now, deadline):
         """Whether the run ends now: cancelled, timed out, or its workload exited."""
         if self.child.returncode is None and now >= deadline and not self._cancelled():
+            self.timed_out = True
             self.outcome["error"] = f"Timed out after {self.settings['timeout_seconds']} seconds"
         return self._cancelled() or self.outcome["error"] is not None or self.child.returncode is not None
 
@@ -269,7 +353,7 @@ class Supervisor:
         return self.stop_at is not None
 
     def _signal_all(self, sig):
-        for pid in _members(self.marker, self.child.pid):
+        for pid in self._processes():
             try:
                 os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
@@ -277,6 +361,11 @@ class Supervisor:
 
 
 def status(run):
+    """The run's state, and for an ended run why (cause) and whether its workload started.
+
+    A run whose supervisor never started or died without recording a result is lost; whether
+    its workload started then comes from its phase marks (see _lost).
+    """
     run = Path(run)
     if not run.is_dir():
         return {"missing": True}
@@ -285,20 +374,34 @@ def status(run):
         if not (run / "started").is_dir():
             return {"state": "staged"}
         if time.time() - (run / "started").stat().st_mtime > STARTING_SECONDS:
-            return {
-                "state": "failed",
-                "error": "The run's supervisor never started (its start was interrupted)",
-            }
+            return _lost(run, "The run's supervisor never started (its start was interrupted)")
         return {"state": "queued"}
     if record["state"] == "running" and not _alive(record["pid"]):
         # The supervisor may have recorded its result and exited since the first read.
         record = _read_json(run / "state.json") or record
         if record["state"] == "running":
-            return {
-                "state": "failed",
-                "error": "The run stopped without recording a result (was the machine restarted?)",
-            }
-    return {"state": record["state"], "error": record.get("error")}
+            return _lost(
+                run,
+                "The run stopped without recording a result (was the machine restarted?)",
+                record.get("marker"),
+            )
+    return {
+        "state": record["state"],
+        "error": record.get("error"),
+        "cause": record.get("cause"),
+        "workload_started": record.get("workload_started"),
+    }
+
+
+def _lost(run, error, marker=None):
+    """A lost run's status. Its workload provably never started only when its phase marks say so
+    and none of its processes is left: a supervisor that died alone leaves its run going,
+    unwatched, and it could still start the workload. Then whether it started is unknown (None).
+    """
+    started = workload_started(read_phases(run / "working"))
+    if not started and marker and _members(marker, None):
+        started = None
+    return {"state": "failed", "error": error, "cause": "lost", "workload_started": started}
 
 
 def cancel(run):
@@ -413,19 +516,18 @@ def remove(root, kind, name):
 
 
 def info():
-    """Facts the adapter and doctor report: Python version, home folder and GPUs."""
-    gpus = []
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        gpus = [line.split(", ", 1)[1] for line in result.stdout.splitlines() if ", " in line]
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return {"python": ".".join(map(str, sys.version_info[:3])), "home": str(Path.home()), "gpus": gpus}
+    """Facts the adapter and doctor report: Python version, home folder, GPUs, linger and scope.
+
+    scope says whether runs can have a scope of their own (see run_scope).
+    """
+    listed = command_output(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"]) or ""
+    return {
+        "python": ".".join(map(str, sys.version_info[:3])),
+        "home": str(Path.home()),
+        "gpus": [line.split(", ", 1)[1] for line in listed.splitlines() if ", " in line],
+        "linger": _lingers(),
+        "scope": run_scope({"scope": True}) is not None,
+    }
 
 
 COMMANDS = {

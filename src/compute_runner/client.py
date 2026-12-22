@@ -12,7 +12,7 @@ from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapsho
 from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
 from .results import experiment_dir, outputs_dir, verified_checkpoint
-from .runtime import json_digest, safe_relative, verify_files
+from .runtime import file_digest, json_digest, safe_relative, verify_files
 from .store import Store, load_config, try_lock
 from .worker import Worker, collect_outputs
 
@@ -118,7 +118,7 @@ class Client:
     @staticmethod
     def _intent(spec):
         # Fields added later are left out at their defaults, so earlier request keys still replay.
-        added = {"params": {}, "results_dir": None}
+        added = {"params": {}, "results_dir": None, "memory_limit": None, "core_limit": None}
         unset = {key for key, empty in added.items() if getattr(spec, key) == empty}
         return spec.model_dump(mode="json", exclude=unset)
 
@@ -233,10 +233,12 @@ class Client:
                 raise ValueError(f"The submission is unconfirmed; inspect it first: {job.url}")
             if self.provider(attempt.account).cancel(attempt.ref, job.id):
                 # Removed before it started: no run remains for the worker to poll.
+                attempt.cause, attempt.finished_at = "cancelled", time.time()
                 return self.store.update(
                     job_id,
                     state="cancelled",
-                    finished_at=time.time(),
+                    attempts=job.attempts,
+                    finished_at=attempt.finished_at,
                     wait_reason=f"Cancelled before it started on {attempt.account}",
                     download_state="disabled",
                 )
@@ -407,6 +409,24 @@ class Client:
         new = self._new_job(spec, saved, target, self._same_experiment(job), job)
         return self._add([new], request_key, fingerprint)
 
+    def continue_lost(self, job_id) -> JobRecord:
+        """Continue a job whose run was lost, as the worker does with auto_continue on (D-10).
+
+        As continue_run, under the request key auto-continue:JOB, so asking again, such as after a
+        worker restart, replays the first continuation. A job that was itself resumed continues
+        only from a checkpoint other than the one it got, so runs lost before saving one are not
+        continued in a loop.
+        """
+        job = self.get(job_id)
+        resumed = [bundle for alias, bundle in job.snapshot["inputs"].items() if alias.upper() == "RESUME"]
+        if resumed:
+            folder = outputs_dir(job) / "checkpoints"
+            name = verified_checkpoint(folder)
+            earlier = bundle_manifest(self.config.state_dir, resumed[0]["digest"]).get(name)
+            if earlier is not None and earlier["sha256"] == file_digest(folder / name):
+                raise ValueError(f"It saved no checkpoint since it was resumed from {name}")
+        return self.continue_run(job_id, request_key=f"auto-continue:{job_id}")
+
     def move(self, job_id, account: str, *, transfer: bool = False) -> JobRecord:
         """Place a job that has not been submitted on another configured account.
 
@@ -517,7 +537,7 @@ class Client:
         return {item.id: self.provider(item.id).quota() for item in self.config.accounts}
 
     def worker(self):
-        return Worker(self.config, self.provider, self.store)
+        return Worker(self.config, self.provider, self.store, continue_lost=self.continue_lost)
 
     def worker_health(self):
         path = self.config.state_dir / "worker.json"

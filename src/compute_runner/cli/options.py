@@ -56,6 +56,16 @@ WORKLOAD = {
     "requirements": Annotated[
         str | None, typer.Option(help="Requirements file in the source folder to install; needs internet")
     ],
+    "memory_limit": Annotated[
+        str | None,
+        typer.Option(
+            help="Most memory the run may use, such as 8GiB; enforced on SSH machines that allow it"
+        ),
+    ],
+    "core_limit": Annotated[
+        float | None,
+        typer.Option(help="Most CPU cores the run may use, such as 2.5; enforced as --memory-limit is"),
+    ],
 }
 
 

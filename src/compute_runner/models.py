@@ -8,7 +8,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ByteSize, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .paths import application_dir
 from .security import validate_nonsecret_env
@@ -85,6 +85,11 @@ class JobSpec(Model):
     params: dict[str, str | int | float | bool] = Field(default_factory=dict)
     # Parent of the experiment folders; None uses the configured folder or results/ beside the code.
     results_dir: Path | None = None
+    # Caps on the run's memory (bytes, or a size such as "8GiB") and CPU cores, where the machine
+    # enforces them: SSH machines whose user manager lingers (docs/ssh.md, "Limits"). None takes
+    # the account's default, if it has one.
+    memory_limit: ByteSize | None = Field(default=None, gt=0)
+    core_limit: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_options(self):
@@ -157,6 +162,12 @@ class SshSettings(Model):
     # Where runs, bundles and virtual environments live on the machine; relative to the home folder.
     workdir: str = ".compute-runner"
     python: str = "python3"
+    # Run each job in a systemd scope of its own when the machine's user manager lingers: exact
+    # resource figures, and the only way limits apply (docs/ssh.md, "Limits").
+    scope: bool = True
+    # Limits for jobs that set none themselves; see JobSpec.
+    memory_limit: ByteSize | None = Field(default=None, gt=0)
+    core_limit: float | None = Field(default=None, gt=0)
 
     @field_validator("workdir")
     @classmethod
@@ -222,6 +233,9 @@ class Config(Model):
     # Days after a job finished before the worker deletes its local leftovers and queue record;
     # None keeps them until a cleanup. See docs/operations.md, "Cleanup".
     retention_days: float | None = Field(default=None, gt=0)
+    # Continue a resumable job from its checkpoint when its machine was lost after the workload
+    # started (cause lost); see docs/operations.md, "Lost runs".
+    auto_continue: bool = False
     state_dir: Path = Field(default_factory=lambda: application_dir("STATE"))
 
     @model_validator(mode="before")
@@ -314,13 +328,28 @@ def checked_states(states) -> list[str] | None:
     return sorted(set(states))
 
 
+# Why a run that did not succeed ended: its workload exited non-zero, it ran out of time, it was
+# cancelled, its memory limit killed it, its setup (restoring files, installing requirements)
+# failed, or it ended without recording a result (lost: a machine restarted or a supervisor died).
+Cause = Literal["workload", "timeout", "cancelled", "out_of_memory", "setup", "lost"]
+# Attempts with no run left to follow: the provider refused it, or it was lost before its workload
+# started and the job launched again.
+ENDED = {"rejected", "lost"}
+
+
 class Attempt(Model):
     number: int
     account: str
     ref: str
     url: str | None = None
-    state: Literal["submitting", "accepted", "rejected", "uncertain"] = "submitting"
+    state: Literal["submitting", "accepted", "rejected", "uncertain", "lost"] = "submitting"
     started_at: float = Field(default_factory=time.time)
+    # When the worker saw the provider accept the run, report it running, and report it ended; on
+    # the worker's clock, so they are as coarse as its polling.
+    accepted_at: float | None = None
+    running_at: float | None = None
+    finished_at: float | None = None
+    cause: Cause | None = None
     error: str | None = None
 
 
@@ -378,8 +407,8 @@ class JobRecord(Model):
 
     @property
     def remote_ref(self) -> str | None:
-        """The latest attempt's remote run, unless the provider definitively rejected it."""
-        return self.attempts[-1].ref if self.attempts and self.attempts[-1].state != "rejected" else None
+        """The latest attempt's remote run, unless it has none left to follow (see ENDED)."""
+        return self.attempts[-1].ref if self.attempts and self.attempts[-1].state not in ENDED else None
 
     @property
     def url(self) -> str | None:

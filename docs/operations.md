@@ -87,8 +87,10 @@ Use `compute-runner worker run` to run in the foreground, or `compute-runner wor
 | Results folder | `results/` beside each workload's code |
 | Dataset copies between accounts | Off |
 | Retention | Off |
+| Automatic continuation of lost runs | Off |
+| Per-job memory and CPU limits | None |
 
-Set an account's resource limits through `compute-runner account add`, and failover, polling, strict mode, the results folder, dataset copies and retention through `compute-runner init`, then restart the worker. Omitted options keep their saved values:
+Set an account's resource limits through `compute-runner account add`, and failover, polling, strict mode, the results folder, dataset copies, retention and automatic continuation through `compute-runner init`, then restart the worker. Omitted options keep their saved values:
 
 ```bash
 compute-runner account add kaggle YOUR_KAGGLE_USERNAME --cpu-limit 5 --gpu-limit 1
@@ -98,6 +100,8 @@ compute-runner service restart
 ```
 
 The results folder applies to jobs submitted after the change; existing jobs keep their run folders.
+
+A job can cap its memory and CPU cores with `--memory-limit 8GiB` and `--core-limit 4` on `submit` (or `memory_limit` and `core_limit` in a workload YAML). An SSH account can give defaults for jobs that set none, `account add ssh NAME --memory-limit 16GiB --core-limit 8`, and `--no-scope` stops it from running jobs in systemd scopes. Limits apply only on SSH machines that run jobs in a scope; elsewhere, Kaggle included, nothing enforces them and the run's usage says `enforced: false`. See [SSH machines](ssh.md#limits).
 
 A resource limit of zero pauses launches for that account's pool. CPU and GPU queues are independent, and each account has its own. The worker writes each account's last discovery to `accounts.json` in the state directory. Each discovery also reads the account's GPU quota, and the worker accounts for discovered external runs and quota before admission. On Kaggle, discovery checks only notebooks run within the last 24 hours, which keeps it within Kaggle's rate limits, and reads each active run's own settings once, because Kaggle's notebook listing reports every notebook as CPU. On an SSH machine, it lists the runner's own runs in the work directory. Discovery can be stale, so Kaggle's capacity and quota responses remain authoritative. Local limits do not guarantee available resources or an unlimited CPU allowance.
 
@@ -128,6 +132,8 @@ Error messages saved with jobs always receive the strict redaction, because they
 | Status check failure | Keep the run's slot reserved, save the error, and check again next cycle; other jobs are unaffected |
 | Unresolved remote execution | Set `needs_attention` and continue reserving capacity |
 | Workload failure | Set `failed` and collect available outputs without rerunning the computation |
+| Run lost before its workload started | Launch it again, at most twice; see [Lost runs](#lost-runs) |
+| Run lost after its workload started | Set `failed` with cause `lost` and collect available outputs; with `auto_continue`, continue a resumable job. See [Lost runs](#lost-runs) |
 | Transient upload error | Keep the job preparing on its account; completed uploads are kept and the rest retried |
 | Nonretryable upload or authentication error | Set `blocked` and retain the diagnostic message |
 | Dataset the job's account cannot read | Copy it when allowed; otherwise set `blocked` and name an account that can read it. See [Datasets across accounts](accounts.md#datasets-across-accounts) |
@@ -136,6 +142,17 @@ Error messages saved with jobs always receive the strict redaction, because they
 | Download failure | Preserve execution status and retry output collection independently after 1, 2, 4, … minutes, then hourly |
 
 Each attempt records its remote reference (a Kaggle notebook slug, or a run folder on an SSH machine) before the remote request. The worker creates a new reference for each attempt and never overwrites an earlier one.
+
+Each attempt also records when the worker saw it accepted, running and finished, and, for a run that did not succeed, its `cause`: `workload` (the workload exited with an error), `setup` (restoring files or installing requirements failed before the workload began), `out_of_memory` (its memory limit killed it), `timeout`, `cancelled`, or `lost` (it ended without recording a result). Kaggle reports no cause, so a failed Kaggle run is `workload` until its usage record arrives with its outputs and shows otherwise. Agent summaries carry the latest attempt's cause; `job.json` lists each attempt's.
+
+### Lost runs
+
+A run is lost when it ends without recording a result: its machine restarted, a cloud VM disappeared, or its supervisor was killed. Each run marks its phases in `kgr/phases` in its working folder (install, restore, workload), so the machine can tell whether its workload had started.
+
+- Lost before its workload started: nothing of the workload ran, so the worker launches the job again by itself, as after a passing rejection. The job shows `queued` with the reason `Run lost on ACCOUNT before its workload started; launching again (1 of 2)`, and its uploads are checked again on the machine. With failover, it can move to another account, though never back to one that lost one of its runs. This happens at most twice; a third loss fails the job with cause `lost`.
+- Lost after its workload started, or when the machine cannot tell: the workload may have written results or spent quota, so repeating it is the user's decision. The job fails with cause `lost`, and whatever outputs remain are collected.
+
+`compute-runner init --auto-continue` turns on automatic continuation (off by default; restart the worker after changing it). Then, once a job that failed with cause `lost` has its outputs downloaded, the worker continues it as `compute-runner continue` would, from its verified checkpoint, as the next run of its experiment. It does so only for resumable jobs (a downloaded `checkpoints/latest.json` that verifies), and, for a job that was itself a continuation, only from a checkpoint other than the one it was resumed from, so runs lost before saving a new checkpoint are not continued in a loop. The continuation uses the request key `auto-continue:JOB_ID`, so it is made once, also across worker restarts. A job that cannot be continued stays `failed`, and the worker logs why.
 
 `retry` accepts a terminal or blocked job when no execution remains outstanding. It uses saved snapshots. Submit a new workload to change the code or settings.
 
@@ -162,7 +179,7 @@ Default locations:
 | `~/.config/compute-runner/credentials.json` | Every account's keys, tokens and passwords; see [Credentials](accounts.md#credentials) |
 | `~/.config/compute-runner/known_hosts` | SSH host keys accepted with `--trust-new-host` or `account import` |
 | `~/.config/compute-runner/keys/` | SSH private keys saved by `account import`; see [Moving accounts to another computer](accounts.md#moving-accounts-to-another-computer) |
-| `~/.local/share/compute-runner/queue.sqlite3` | Jobs, batches, request receipts, each job's latest event, run numbers, downloaded-file receipts, and dataset copies |
+| `~/.local/share/compute-runner/queue.sqlite3` | Jobs, batches, request receipts, each job's latest event, run numbers, downloaded-file receipts, dataset copies, and each downloaded run's measured usage with its machine's profile |
 | `~/.local/share/compute-runner/bundles/DIGEST/payload.zip` | Immutable source, input, and dataset-copy snapshots, each one archive |
 | `~/.local/share/compute-runner/uploads/DIGEST/` | Kaggle bundle datasets: the files uploaded (`dataset/`) and each account's creation receipts |
 | `~/.local/share/compute-runner/logs/JOB_ID.log` | Logs fetched from providers, and live snapshots reused for the polling interval; once a job's download saves its `run.log`, that is read instead and the copy is deleted |
@@ -174,7 +191,7 @@ Global `--config-dir` and `--state-dir` options select alternate CLI locations. 
 
 Configurations and job records saved by single-account versions are read as the account `kaggle:OWNER`; their URLs and request keys keep working. `COMPUTE_RUNNER_CONFIG_DIR` and `COMPUTE_RUNNER_STATE_DIR` select alternate default directories; the older `KGR_CONFIG_DIR` and `KGR_STATE_DIR` variables remain supported. Existing installations are discovered automatically when the new default locations contain no configuration or queue. Installation of the renamed service disables the previous managed service so only one worker owns the queue. Workload-facing `KGR_*` variables, bundle formats, and remote artifact IDs remain stable for saved jobs and training scripts.
 
-Results go to run folders outside the state directory; see [Results](results.md). The queue database is the source of truth for them: it records each run's number and folder, and the size and SHA-256 of every file downloaded, so an interrupted download resumes without fetching verified files again. `run.log` is present when the provider exposes a log.
+Results go to run folders outside the state directory; see [Results](results.md). The queue database is the source of truth for them: it records each run's number and folder, and the size and SHA-256 of every file downloaded, so an interrupted download resumes without fetching verified files again. `run.log` is present when the provider exposes a log. `usage.json` is what the run measured about itself (`kgr/usage.json` in its working folder): it is always downloaded, whatever the output filters say, while the runtime's other `kgr/` files are not. Its figures, without the samples over time, are also kept in the queue's `usage` table, which outlives job records, because estimates of later runs need the history; `compute-runner status JOB_ID` and `compute-runner agent runtime JOB_ID` show them.
 
 Output filters match remote relative paths such as `outputs/*.json`. Logs are collected independently of those filters. Files the provider no longer has after a failure or timeout cannot be recovered.
 
@@ -187,5 +204,7 @@ Nothing removes notebooks, datasets, SSH run folders or results automatically, n
 Version 0.2 upgrades schema version 1 to version 2 by adding batch and request records. Version 0.3 upgrades it to version 3, whose job records name their account. Version 0.4 upgrades it to version 4, adding run numbers, download receipts, and dataset copies. Existing job IDs, events, and snapshots are preserved. Older application versions cannot open the upgraded database.
 
 Version 0.6 keeps schema version 4 and compacts the queue once, when it is first opened: job records keep each input's digest and size rather than its file list, which the snapshot holds, and only each job's latest event is kept. On a large queue that first open takes a few seconds. Older versions can still open the result.
+
+The current version upgrades any earlier schema to version 6. Schema 5 drops source file lists from job records and the path from download receipts. Schema 6 adds the `usage` and `machines` tables, and attempts that may be `lost`, which earlier versions cannot read. Older application versions cannot open the upgraded database.
 
 Back up the database before upgrading. To restore an older application version, stop the worker and restore a compatible backup. Preserve any jobs and artifacts created after that backup separately.

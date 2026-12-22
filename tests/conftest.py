@@ -71,11 +71,12 @@ class FakeProvider(KaggleProvider):
         return dict(ref=metadata["id"], version=1)
 
     def status(self, ref):
-        """Tests set Kaggle's raw states in remote."""
+        """Tests set Kaggle's raw states in remote, and may add the cause and workload_started of SSH."""
         if ref not in self.remote:
             raise RemoteError("not found", "missing", definitive=True)
         raw = self.remote[ref]
-        return dict(state=STATES.get(raw["state"]), detail=raw["state"], error=raw["error"])
+        extra = {key: raw[key] for key in ("cause", "workload_started") if key in raw}
+        return dict(state=STATES.get(raw["state"]), detail=raw["state"], error=raw["error"], **extra)
 
     def download(self, ref, sink):
         self.download_calls += 1
@@ -149,3 +150,23 @@ def staged_launcher(backend, job):
 
 def due(client, job_id):
     client.store.update(job_id, next_action_at=0, download_retry_at=0)
+
+
+def checkpoints(backend, digest=None, step=10):
+    """Make the backend's runs save checkpoints as the skill's helper does, the latest at step.
+
+    digest replaces the checkpoint's SHA-256 in latest.json, to make it fail verification.
+    """
+    weights = f"weights at step {step}"
+    backend.output_files = {
+        "outputs/checkpoints/checkpoint-step-000000000005.pt": "older",
+        f"outputs/checkpoints/checkpoint-step-{step:012d}.pt": weights,
+        "outputs/checkpoints/latest.json": json.dumps(
+            dict(
+                schema_version=1,
+                file=f"checkpoint-step-{step:012d}.pt",
+                sha256=digest or hashlib.sha256(weights.encode()).hexdigest(),
+                global_step=step,
+            )
+        ),
+    }

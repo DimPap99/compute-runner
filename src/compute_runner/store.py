@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .models import COLLECTED, MOVABLE, TERMINAL, BatchRecord, Config, JobRecord, slim_snapshot
 from .paths import application_dir, run_folder, run_number
+from .runtime import json_digest
 
 logger = logging.getLogger(__name__)
 LOW_DISK_FRACTION = 0.10
@@ -143,9 +144,51 @@ def atomic_json(path: Path, value, *, if_changed=False) -> bool:
     return True
 
 
-def _compact_json(value) -> str:
-    """A record as the queue stores it: compact UTF-8, as pydantic writes it."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+def _compact_json(value, *, sort_keys=False) -> str:
+    """A record as the queue stores it: compact UTF-8, as pydantic writes it.
+
+    sort_keys makes it canonical, so equal values are equal text, as usage rows' params must be.
+    """
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
+
+
+# A usage summary's fields (see runtime.Usage) that its row keeps as JSON detail; the sample
+# series stays in the run folder.
+USAGE_DETAIL = (
+    "method",
+    "mean_cores",
+    "peak_cores",
+    "phases",
+    "gpus",
+    "limits",
+    "charged_peak_bytes",
+    "oom_kills",
+    "final",
+)
+# What the views read of a usage row besides its detail: the attempt, then its figures (seconds and
+# bytes).
+USAGE_COLUMNS = (
+    "attempt",
+    "account",
+    "state",
+    "cause",
+    "seconds",
+    "setup_seconds",
+    "cpu_seconds",
+    "memory_peak",
+    "gpu_memory_peak",
+)
+
+
+def _figure(value):
+    """A measured number, or None: the summary is written on the machine, where the workload could
+    overwrite it with anything, and must not stop its outputs from being collected."""
+    return value if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _shaped(value, kind):
+    """value if it is of kind (dict or list), else an empty one; see _figure."""
+    return value if isinstance(value, kind) else kind()
 
 
 def vacuum(db) -> None:
@@ -187,9 +230,10 @@ class Store:
         """)
         version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
         # 3: job records name an account; 4: run folders, output receipts and dataset copies;
-        # 5: records without file lists, which older versions read. Older versions must not
-        # open newer queues.
-        if version not in {"1", "2", "3", "4", "5"}:
+        # 5: records without file lists, which older versions read; 6: usage history and machine
+        # profiles, and attempts that may be lost, which version 5 cannot load. Older versions
+        # must not open newer queues.
+        if version not in {"1", "2", "3", "4", "5", "6"}:
             raise RuntimeError(f"Unsupported state schema {version}; do not open with this version")
         db.executescript("""
             BEGIN IMMEDIATE;
@@ -218,7 +262,23 @@ class Store:
             CREATE INDEX IF NOT EXISTS job_download
                 ON jobs(state, IFNULL(json_extract(record,'$.download_state'),'pending'));
             CREATE INDEX IF NOT EXISTS job_account ON jobs(lower(json_extract(record,'$.account')));
-            UPDATE meta SET value='5' WHERE key='schema_version';
+            CREATE TABLE IF NOT EXISTS machines (
+                id INTEGER PRIMARY KEY, account TEXT NOT NULL, digest TEXT NOT NULL,
+                profile TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+                UNIQUE (account, digest)
+            );
+            -- One row per attempt whose usage was downloaded. Rows outlive their job records,
+            -- because estimates need the history; the sample series stays in the run folder.
+            CREATE TABLE IF NOT EXISTS usage (
+                job_id TEXT NOT NULL, attempt INTEGER NOT NULL, account TEXT NOT NULL,
+                machine INTEGER REFERENCES machines(id), name TEXT NOT NULL, params TEXT NOT NULL,
+                source TEXT NOT NULL, pool TEXT NOT NULL, state TEXT NOT NULL, cause TEXT,
+                recorded_at REAL NOT NULL, seconds REAL, setup_seconds REAL, cpu_seconds REAL,
+                memory_peak INTEGER, gpu_memory_peak INTEGER, detail TEXT NOT NULL,
+                PRIMARY KEY (job_id, attempt)
+            );
+            CREATE INDEX IF NOT EXISTS usage_name ON usage(name, account);
+            UPDATE meta SET value='6' WHERE key='schema_version';
             COMMIT;
         """)
         if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
@@ -409,6 +469,74 @@ class Store:
                 (job_id, name, bytes, sha256),
             )
 
+    def record_usage(self, job: JobRecord, attempt_number: int, usage: dict) -> None:
+        """Keep what an attempt measured (a runtime.Usage summary) with the fields that group similar
+        runs: name, params, source digest and pool. Its machine's profile is kept once per account.
+
+        seconds is the workload phase, setup_seconds the phases before it; gpu_memory_peak sums the
+        run's GPUs. Recording an attempt again replaces its row.
+        """
+        attempt = next(attempt for attempt in job.attempts if attempt.number == attempt_number)
+        phases = {name: _figure(value) for name, value in _shaped(usage.get("phases"), dict).items()}
+        setup = [value for name, value in phases.items() if name != "workload" and value is not None]
+        gpus = [
+            _figure(_shaped(gpu, dict).get("memory_peak_bytes")) for gpu in _shaped(usage.get("gpus"), list)
+        ]
+        gpus = [peak for peak in gpus if peak is not None]
+        profile = _shaped(usage.get("machine"), dict)
+        now = time.time()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            machine = self._machine(db, attempt.account, profile, now) if profile else None
+            db.execute(
+                "INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    job.id,
+                    attempt.number,
+                    attempt.account,
+                    machine,
+                    job.spec.name,
+                    _compact_json(job.spec.params, sort_keys=True),
+                    job.snapshot["source"]["digest"],
+                    job.pool,
+                    job.state,
+                    attempt.cause,
+                    now,
+                    phases.get("workload"),
+                    sum(setup) if setup else None,
+                    _figure(usage.get("cpu_seconds")),
+                    _figure(usage.get("memory_peak_bytes")),
+                    sum(gpus) if gpus else None,
+                    _compact_json({key: usage[key] for key in USAGE_DETAIL if key in usage}, sort_keys=True),
+                ),
+            )
+
+    @staticmethod
+    def _machine(db, account: str, profile: dict, now: float) -> int:
+        """The row of the account's machine with this profile, added or marked seen now."""
+        return db.execute(
+            "INSERT INTO machines(account,digest,profile,first_seen,last_seen) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(account,digest) DO UPDATE SET last_seen=excluded.last_seen RETURNING id",
+            (account, json_digest(profile), _compact_json(profile, sort_keys=True), now, now),
+        ).fetchall()[0][0]
+
+    def usage(self, job_id) -> list[dict]:
+        """What each of a job's downloaded attempts measured, oldest first: USAGE_COLUMNS, the
+        row's detail, and the machine's profile."""
+        columns = ",".join("u." + name for name in USAGE_COLUMNS)
+        with self.connection() as db:
+            rows = db.execute(
+                f"SELECT {columns},u.detail,m.profile FROM usage u LEFT JOIN machines m ON m.id=u.machine "
+                "WHERE u.job_id=? ORDER BY u.attempt",
+                (job_id,),
+            ).fetchall()
+        return [
+            dict(zip(USAGE_COLUMNS, row, strict=False))
+            | json.loads(row[-2])
+            | {"machine": json.loads(row[-1] or "null")}
+            for row in rows
+        ]
+
     def dataset_copy(self, source) -> dict | None:
         """The local bundle made from a provider dataset version, if one was made."""
         with self.connection() as db:
@@ -579,7 +707,8 @@ class Store:
         """Remove finished jobs' records, events and output receipts; return the IDs removed.
 
         Their run numbers stay, so a number is never given twice, and so do their batch entries,
-        so replaying their request key is refused rather than run again. See cleanup, "record".
+        so replaying their request key is refused rather than run again. Their usage rows stay
+        too: estimates need the history. See cleanup, "record".
         """
         terminal = ",".join("?" * len(TERMINAL))
         removed = []

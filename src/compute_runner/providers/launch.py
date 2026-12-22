@@ -35,7 +35,8 @@ def launch_config(job: JobRecord, state_dir: Path, inputs: dict, **location) -> 
     """The runtime configuration for one attempt.
 
     inputs maps each alias to where the runtime finds it (see runtime.bootstrap); location says
-    where the source bundle is, such as source_ref on Kaggle. A single-file source is embedded.
+    where the run and its source bundle are, such as source_ref on Kaggle, and supervised=True
+    when a supervisor measures the run, so the runtime need not. A single-file source is embedded.
     """
     snapshot = job.snapshot
     source = snapshot["source"]

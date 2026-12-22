@@ -132,7 +132,7 @@ def test_d4_opening_a_schema_4_queue_takes_file_lists_and_receipt_paths_out(setu
         [record] = [json.loads(row[0]) for row in db.execute("SELECT record FROM jobs")]
         assert record["snapshot"]["source"] == saved
         assert dict(db.execute("SELECT key,value FROM meta WHERE key IN ('schema_version','compacted')")) == {
-            "schema_version": "5",
+            "schema_version": "6",
             "compacted": "2",
         }
         plan = db.execute(

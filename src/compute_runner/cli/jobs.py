@@ -50,8 +50,9 @@ def submit(
 
 
 def status(ctx: typer.Context, job_id: str):
-    """Print a job's full record."""
-    output(ctx).emit(client(ctx).get(full_id(ctx, job_id)))
+    """Print a job's full record, and what its runs measured (usage)."""
+    job = client(ctx).get(full_id(ctx, job_id))
+    output(ctx).emit(job_dict(job) | {"usage": client(ctx).store.usage(job.id)})
 
 
 def watch(ctx: typer.Context, job_id: str):

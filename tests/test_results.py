@@ -1,6 +1,5 @@
 """Run folders are fixed at submission and filled by the worker; agents only read them."""
 
-import hashlib
 import json
 import os
 import re
@@ -19,7 +18,7 @@ from compute_runner.client import resume_required
 from compute_runner.results import outputs_dir
 from compute_runner.workloads import load_specs, workload_specs
 
-from conftest import due, staged_launcher
+from conftest import checkpoints, due, staged_launcher
 
 
 def finish(client, backend, state="COMPLETE"):
@@ -243,7 +242,7 @@ def test_names_inputs_and_requirements_need_no_workload_file(tmp_path, monkeypat
 def test_earlier_request_keys_still_replay(setup):
     client, _, spec = setup
     intent = client._intent(client._normalize(spec))
-    assert "params" not in intent and "results_dir" not in intent
+    assert not {"params", "results_dir", "memory_limit", "core_limit"} & set(intent)
 
 
 def test_inputs_can_name_another_jobs_outputs(setup):
@@ -268,21 +267,6 @@ def saved_files(client, bundle) -> list[str]:
     """A saved input's files, from its bundle's manifest: job records keep inputs by digest and size."""
     assert "files" not in bundle
     return sorted(bundle_manifest(client.config.state_dir, bundle["digest"]))
-
-
-def checkpoints(backend, digest=None):
-    backend.output_files = {
-        "outputs/checkpoints/checkpoint-step-000000000005.pt": "older",
-        "outputs/checkpoints/checkpoint-step-000000000010.pt": "weights",
-        "outputs/checkpoints/latest.json": json.dumps(
-            dict(
-                schema_version=1,
-                file="checkpoint-step-000000000010.pt",
-                sha256=digest or hashlib.sha256(b"weights").hexdigest(),
-                global_step=10,
-            )
-        ),
-    }
 
 
 def test_continue_resumes_from_the_verified_checkpoint_as_the_next_run(two_accounts):

@@ -49,6 +49,8 @@ def test_both_submit_commands_take_the_same_workload_options():
         "param",
         "name",
         "input",
+        "memory_limit",
+        "core_limit",
     }
     assert shared | {"requirements"} <= options("submit") & options("agent", "submit")
 

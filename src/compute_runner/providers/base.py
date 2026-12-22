@@ -166,6 +166,8 @@ class Provider(ABC):
         """{"state": ..., "detail": raw provider state, "error": str | None}.
 
         state is queued, running, cancelling, succeeded, failed or cancelled; None if unrecognized.
+        A provider that knows why a run ended adds the optional keys "cause" (see models.Cause)
+        and "workload_started" (bool), which decide whether a lost run may launch again (D-10).
         """
 
     @abstractmethod

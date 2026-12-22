@@ -47,6 +47,8 @@ Source and input paths are relative to the YAML file. Entrypoint and requirement
 | `auto_download` | `true` | Download outputs after execution terminates |
 | `output_patterns` | Unset | Glob filters for remote output paths. Unset selects all files |
 | `results_dir` | Unset | Parent of the experiment folders for this workload; see [Results](results.md) |
+| `memory_limit` | Unset | Most memory the run may use, in bytes or as a size such as `8GiB`; enforced only on SSH machines that run jobs in a scope, where a run over it ends with cause `out_of_memory`. Unset takes the SSH account's default. See [SSH machines](ssh.md#limits) |
+| `core_limit` | Unset | Most CPU cores the run may use, such as `2.5`; enforced as `memory_limit` is |
 
 Unknown fields are rejected. Input names must be unique ignoring case. Environment names beginning with `KGR_` are reserved. Provider-specific values are checked against the job's account when it is submitted or moved.
 

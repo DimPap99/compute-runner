@@ -86,7 +86,7 @@ class Submitter(Component):
         )
 
     def _accepted(self, job: JobRecord, attempt: Attempt) -> None:
-        attempt.state = "accepted"
+        attempt.state, attempt.accepted_at = "accepted", time.time()
         job.attempts[-1] = attempt
         self.store.update(
             job.id,

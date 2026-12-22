@@ -1,4 +1,8 @@
-"""Following a submitted run: its remote state becomes the job's, or the job waits to reconcile."""
+"""Following a submitted run: its remote state becomes the job's, or the job waits to reconcile.
+
+A run lost before its workload started launches again (D-10): nothing of it ran, so repeating it
+cannot repeat its work.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,11 @@ REMOTE_STATES = {
     "failed": "failed",
     "cancelled": "cancelled",
 }
+# Why a run ended, by job state, when the provider does not say (Kaggle); a failed run's usage
+# record refines it once downloaded (see results.JobOutputs).
+CAUSES = {"failed": "workload", "cancelled": "cancelled"}
+# How often a job launches again after runs lost before their workload started.
+RELAUNCHES = 2
 
 
 class Poller(Component):
@@ -75,7 +84,12 @@ class Poller(Component):
         )
 
     def _observed(self, job: JobRecord, attempt: Attempt, status: dict, state: str, now: float) -> None:
-        attempt.state = "accepted"
+        # Times are set as the worker sees each change, so runs it saw before keeping them stay
+        # unknown; a submission whose outcome was uncertain is accepted when the provider shows it.
+        if attempt.state != "accepted":
+            attempt.state, attempt.accepted_at = "accepted", now
+        if state == "running" and job.state != "running" and attempt.running_at is None:
+            attempt.running_at = now
         changes = dict(
             state=state,
             remote_state=status.get("detail"),
@@ -87,6 +101,40 @@ class Poller(Component):
             next_action_at=now + self.config.poll_seconds,
         )
         if state in TERMINAL:
-            changes["finished_at"] = now
+            attempt.finished_at, attempt.cause = now, status.get("cause") or CAUSES.get(state)
             self.discoverer.forget(attempt.account, attempt.ref)
+            if self._lost_before_start(job, status):
+                self._relaunch(job, attempt, status)
+                return
+            changes["finished_at"] = now
         self.store.update(job.id, expected={job.state}, **changes)
+
+    @staticmethod
+    def _lost_before_start(job: JobRecord, status: dict) -> bool:
+        """The run ended without a result, its phase markers show its workload never started, and
+        the job has not launched again RELAUNCHES times yet. Unknown evidence counts as started."""
+        return (
+            status.get("cause") == "lost"
+            and status.get("workload_started") is False
+            and sum(earlier.state == "lost" for earlier in job.attempts) < RELAUNCHES
+        )
+
+    def _relaunch(self, job: JobRecord, attempt: Attempt, status: dict) -> None:
+        """Queue the job again, as after a passing rejection, so the dispatcher launches the next
+        attempt, here or, through failover, elsewhere. The machine may have lost its files with the
+        run, so the job's uploads are checked again."""
+        attempt.state = "lost"
+        attempt.error = safe_message(status["error"]) if status.get("error") else None
+        lost = sum(earlier.state == "lost" for earlier in job.attempts)
+        self.store.update(
+            job.id,
+            expected={job.state},
+            state="queued",
+            attempts=job.attempts,
+            remote_state=None,
+            error=None,
+            upload_refs={},
+            wait_reason=f"Run lost on {attempt.account} before its workload started; "
+            f"launching again ({lost} of {RELAUNCHES})",
+            next_action_at=0,
+        )
