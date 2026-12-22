@@ -1,5 +1,7 @@
 import json
+import os
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -9,6 +11,7 @@ from typer.testing import CliRunner
 
 from compute_runner import AgentClient, Client, JobSpec
 from compute_runner.cli import app
+from compute_runner.providers import RemoteError
 from compute_runner.store import Store
 
 from conftest import due
@@ -179,7 +182,7 @@ def test_change_cursor_coalesces_paginates_and_ignores_poll_noise(setup):
     agent = client.agent()
     for _ in range(3):
         for job in batch.jobs:
-            client.store.update(job.id, last_polled_at=123, next_action_at=456)
+            client.store.update(job.id, next_action_at=456)
     first = agent.changes(limit=2)
     assert first["has_more"] and len(first["jobs"]) == 2
     seen = {j["id"] for j in first["jobs"]}
@@ -234,7 +237,7 @@ def test_old_queue_migrates_and_legacy_events_are_visible(setup):
     summary = Client(config=client.config).agent().changes()["jobs"][0]
     assert summary["id"] == job.id and summary["batch_id"] is None
     with migrated.connection() as db:
-        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "4"
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "5"
 
 
 def test_bounded_utf8_logs_are_cached_and_failed_refresh_keeps_old_copy(setup):
@@ -273,6 +276,51 @@ def test_bounded_utf8_logs_are_cached_and_failed_refresh_keeps_old_copy(setup):
         agent.logs(job.id, refresh=True)
     assert path.read_text() == data
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_d13_a_cached_log_is_dropped_once_run_log_is_downloaded(setup):
+    client, backend, spec = setup
+    job = client.submit(spec)
+    client.worker().tick()
+    backend.remote[client.get(job.id).remote_ref]["state"] = "COMPLETE"
+    backend.download_error = RemoteError("offline")
+    due(client, job.id)
+    client.worker().tick()
+    agent = client.agent()
+    # Finished, but its download failed: the log is fetched into a private copy.
+    copy = Path(agent.logs(job.id)["path"])
+    assert copy.is_file() and client.get(job.id).download_state == "error"
+    backend.download_error = None
+    due(client, job.id)
+    client.worker().tick()
+    # The download saved run.log, so the worker dropped the copy, and reads make no remote call.
+    assert not copy.exists()
+    found = agent.logs(job.id)
+    assert found["path"] == str(client.get(job.id).result_dir / "run.log") and not found["fetched"]
+    # A refresh fetches into a copy again, and the next read drops it.
+    assert agent.logs(job.id, refresh=True)["path"] == str(copy)
+    assert agent.logs(job.id)["path"] == found["path"] and not copy.exists()
+
+
+def test_d13_a_live_log_snapshot_is_reused_within_poll_seconds(setup):
+    client, backend, spec = setup
+    client.config.poll_seconds = 30
+    job = client.submit(spec)
+    client.worker().tick()
+    agent = client.agent()
+    first = agent.logs(job.id)
+    assert first["live"] and first["fetched"] and backend.live_calls == 1
+    backend.live_text = "epoch 1\nepoch 2\n"
+    # The worker checks the run every poll_seconds; a snapshot that young is read again.
+    again = agent.logs(job.id)
+    assert again["live"] and not again["fetched"] and again["text"] == "epoch 1\n"
+    assert backend.live_calls == 1
+    refreshed = agent.logs(job.id, refresh=True)
+    assert refreshed["fetched"] and refreshed["text"] == "epoch 1\nepoch 2\n" and backend.live_calls == 2
+    old = time.time() - 30
+    os.utime(first["path"], (old, old))
+    backend.live_text += "epoch 3\n"
+    assert agent.logs(job.id)["text"].endswith("epoch 3\n") and backend.live_calls == 3
 
 
 @pytest.mark.parametrize(

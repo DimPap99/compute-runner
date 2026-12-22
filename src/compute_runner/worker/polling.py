@@ -60,7 +60,6 @@ class Poller(Component):
             wait_reason="Reconciling submission; no duplicate will launch"
             if uncertain
             else "Remote status unavailable; capacity remains reserved",
-            last_polled_at=now,
             next_action_at=now + self.config.poll_seconds,
         )
 
@@ -70,7 +69,6 @@ class Poller(Component):
             job.id,
             expected={job.state},
             remote_state=status.get("detail"),
-            last_polled_at=now,
             state="needs_attention" if self._expired(attempt, now) else job.state,
             wait_reason="Remote execution not confirmed; capacity remains reserved",
             next_action_at=now + self.config.poll_seconds,
@@ -81,7 +79,6 @@ class Poller(Component):
         changes = dict(
             state=state,
             remote_state=status.get("detail"),
-            last_polled_at=now,
             attempts=job.attempts,
             error=safe_message(status["error"]) if status.get("error") else None,
             wait_reason=f"Cancellation requested on {attempt.account}"

@@ -8,14 +8,35 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .paths import application_dir
 from .security import validate_nonsecret_env
 
+# Validation context of records read back from the state directory; see Model.
+SAVED = {"saved": True}
+
 
 class Model(BaseModel):
+    """Strict for what people write: an unknown key is a mistake to report.
+
+    Records the runner saved itself are read with context SAVED, which drops keys this version
+    does not know: fields retired since, or added by a newer version.
+    """
+
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known_keys(cls, data, info: ValidationInfo):
+        if isinstance(data, dict) and info.context and info.context.get("saved"):
+            return {key: value for key, value in data.items() if key in cls.model_fields}
+        return data
+
+    @classmethod
+    def load(cls, text: str | bytes):
+        """A record this runner saved as JSON."""
+        return cls.model_validate_json(text, context=SAVED)
 
 
 PROVIDERS = ("kaggle", "ssh")
@@ -264,20 +285,23 @@ COLLECTED = {"complete", "disabled"}
 
 
 def slim_snapshot(snapshot: dict) -> dict:
-    """A job's snapshot as its record keeps it: input bundles by digest and size, without file lists.
+    """A job's snapshot as its record keeps it: bundles by digest and size, without file lists.
 
-    Nothing reads an input's list from the record, and each bundle's manifest holds it; a large
-    input folder would otherwise put megabytes into a record that every update rewrites. The
-    source keeps its list, which launches and output listings read.
+    Each bundle's manifest holds its list once (see bundle.bundle_manifest); kept in records, the
+    lists were most of the queue's bytes, repeated in every job of an experiment and rewritten by
+    every update.
     """
-    inputs = snapshot.get("inputs") or {}
-    if not any("files" in bundle for bundle in inputs.values()):
+    bundles = {"source": snapshot.get("source"), **(snapshot.get("inputs") or {})}
+    if not any(isinstance(bundle, dict) and "files" in bundle for bundle in bundles.values()):
         return snapshot
-    slim = {
-        alias: {key: value for key, value in bundle.items() if key != "files"}
-        for alias, bundle in inputs.items()
-    }
-    return snapshot | {"inputs": slim}
+
+    def slim(bundle):
+        return {key: value for key, value in bundle.items() if key != "files"}
+
+    slimmed = {"inputs": {alias: slim(bundle) for alias, bundle in (snapshot.get("inputs") or {}).items()}}
+    if snapshot.get("source") is not None:
+        slimmed["source"] = slim(snapshot["source"])
+    return snapshot | slimmed
 
 
 def checked_states(states) -> list[str] | None:
@@ -297,7 +321,6 @@ class Attempt(Model):
     url: str | None = None
     state: Literal["submitting", "accepted", "rejected", "uncertain"] = "submitting"
     started_at: float = Field(default_factory=time.time)
-    version: int | None = None
     error: str | None = None
 
 
@@ -318,7 +341,6 @@ class JobRecord(Model):
     suggested_transfer: bool = False
     error: str | None = None
     next_action_at: float = 0
-    last_polled_at: float | None = None
     finished_at: float | None = None
     download_state: Literal["pending", "downloading", "complete", "error", "disabled"] = "pending"
     download_error: str | None = None
@@ -375,6 +397,20 @@ class JobRecord(Model):
     def movable(self) -> bool:
         """It has no possible remote run, so it can change account."""
         return self.state in MOVABLE
+
+    @property
+    def collected(self) -> bool:
+        """It finished and its outputs are saved, or not wanted: nothing more comes from it."""
+        return self.terminal and self.download_state in COLLECTED
+
+    @property
+    def derived_digests(self) -> set[str]:
+        """Its input bundles made from other jobs' downloaded outputs (job: inputs), which can be remade."""
+        return {
+            bundle["digest"]
+            for alias, bundle in self.snapshot["inputs"].items()
+            if (reference := input_reference(self.spec.inputs.get(alias))) and reference[0] == "job"
+        }
 
     @property
     def outstanding(self) -> bool:

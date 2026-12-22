@@ -8,8 +8,8 @@ from typing import Annotated
 import typer
 
 from .. import service
-from ..store import atomic_json, config_path
-from .common import client, output
+from ..store import load_config
+from .common import client, output, save_settings
 
 worker_app = typer.Typer(no_args_is_help=True, help="Run the scheduler in this terminal or inspect it.")
 service_app = typer.Typer(no_args_is_help=True, help="Manage the worker as a systemd user service.")
@@ -35,8 +35,9 @@ def service_install(ctx: typer.Context, start: Annotated[bool, typer.Option("--s
     """Install and enable the worker as a systemd user service."""
     config = client(ctx).config
     config.account()  # Fails with setup guidance when no account is configured.
-    # Persist a state-dir override so API clients and the service use the same queue.
-    atomic_json(config_path(), config.model_dump(mode="json"))
+    if config.state_dir != load_config().state_dir:
+        # Persist a state-dir override so API clients and the service use the same queue.
+        save_settings(ctx, state_dir=str(config.state_dir))
     output(ctx).emit({"unit": str(service.install(config, start=start))})
 
 

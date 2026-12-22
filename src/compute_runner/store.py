@@ -21,6 +21,8 @@ from .paths import application_dir, run_folder, run_number
 
 logger = logging.getLogger(__name__)
 LOW_DISK_FRACTION = 0.10
+# The version of Store._compact this queue's records went through.
+COMPACTED = 2
 DISK_WRITE_HEADROOM = 16 * 1024 * 1024
 _LOW_DISK_DEVICES = set()
 _LOW_DISK_LOCK = threading.Lock()
@@ -97,10 +99,32 @@ def atomic_write(path: Path, data, *, check_space=False, expected_bytes=None):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        sync_folder(path.parent)
         if check_space or expected_bytes is not None:
             _disk_status(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def sync_folder(folder: Path) -> None:
+    """Make a rename inside folder durable: the folder's entry, not only the file, reaches the disk."""
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def file_lock(path: Path):
+    """Hold an exclusive lock for a read-modify-write of path; other holders wait.
+
+    The lock is a separate hidden file beside path, so replacing path atomically keeps it valid.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path.with_name(f".{path.name}.lock"), "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
 
 
 def json_bytes(value) -> bytes:
@@ -108,8 +132,15 @@ def json_bytes(value) -> bytes:
     return json.dumps(value, indent=2, ensure_ascii=False).encode()
 
 
-def atomic_json(path: Path, value):
-    atomic_write(path, json_bytes(value))
+def atomic_json(path: Path, value, *, if_changed=False) -> bool:
+    """Write value as JSON; with if_changed, only when the file holds something else. True when written."""
+    data = json_bytes(value)
+    if if_changed:
+        with contextlib.suppress(OSError):
+            if path.read_bytes() == data:
+                return False
+    atomic_write(path, data)
+    return True
 
 
 def _compact_json(value) -> str:
@@ -133,6 +164,7 @@ class Store:
         self.root = root
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = root / "queue.sqlite3"
+        self._local = threading.local()
         with self.connection() as db:
             self._migrate(db)
         os.chmod(self.db, 0o600)
@@ -154,9 +186,10 @@ class Store:
             );
         """)
         version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-        # 3: job records name an account; 4: run folders, output receipts and dataset copies.
-        # Older versions must not open newer queues.
-        if version not in {"1", "2", "3", "4"}:
+        # 3: job records name an account; 4: run folders, output receipts and dataset copies;
+        # 5: records without file lists, which older versions read. Older versions must not
+        # open newer queues.
+        if version not in {"1", "2", "3", "4", "5"}:
             raise RuntimeError(f"Unsupported state schema {version}; do not open with this version")
         db.executescript("""
             BEGIN IMMEDIATE;
@@ -174,29 +207,42 @@ class Store:
                 PRIMARY KEY (experiment, number)
             );
             CREATE TABLE IF NOT EXISTS outputs (
-                job_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL,
+                job_id TEXT NOT NULL, name TEXT NOT NULL,
                 bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (job_id, name)
             );
             CREATE TABLE IF NOT EXISTS dataset_copies (
                 source TEXT PRIMARY KEY, digest TEXT NOT NULL, bytes INTEGER NOT NULL,
                 created REAL NOT NULL
             );
-            UPDATE meta SET value='4' WHERE key='schema_version';
+            -- The worker selects by these every cycle; without them each selection parses every record.
+            CREATE INDEX IF NOT EXISTS job_download
+                ON jobs(state, IFNULL(json_extract(record,'$.download_state'),'pending'));
+            CREATE INDEX IF NOT EXISTS job_account ON jobs(lower(json_extract(record,'$.account')));
+            UPDATE meta SET value='5' WHERE key='schema_version';
             COMMIT;
         """)
-        if db.execute("SELECT 1 FROM meta WHERE key='compacted'").fetchone() is None:
+        if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
+            # Schema 5: a receipt's path follows from its name (see results.OutputSink.place).
+            db.execute("ALTER TABLE outputs DROP COLUMN path")
+            db.commit()
+        if int(Store.meta_value(db, "compacted", 0)) < COMPACTED:
             Store._compact(db)
 
     @staticmethod
-    def _compact(db):
-        """Once per queue, slim job records (see slim_snapshot) and keep each job's latest event only.
+    def meta_value(db, key, default=None):
+        row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
 
-        Versions before 0.6 stored both in full; the space freed goes back to the file system. Records
-        are edited as JSON, so one this version cannot load is slimmed too. Older versions read the
-        result, so the schema version stays.
+    @staticmethod
+    def _compact(db):
+        """Once per queue and compaction version, slim job records (see slim_snapshot).
+
+        1: input file lists, and each job's latest event only; 2: source file lists. The space
+        freed goes back to the file system. Records are edited as JSON, so one this version cannot
+        load is slimmed too.
         """
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM meta WHERE key='compacted'").fetchone() is None:
+        if int(Store.meta_value(db, "compacted", 0)) < COMPACTED:
             for job_id, text in db.execute("SELECT id,record FROM jobs").fetchall():
                 record = json.loads(text)
                 snapshot = record.get("snapshot", {})
@@ -204,22 +250,34 @@ class Store:
                     record["snapshot"] = slim
                     db.execute("UPDATE jobs SET record=? WHERE id=?", (_compact_json(record), job_id))
             db.execute("DELETE FROM events WHERE id NOT IN (SELECT MAX(id) FROM events GROUP BY job_id)")
-            db.execute("INSERT INTO meta VALUES ('compacted','1')")
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('compacted',?)", (str(COMPACTED),))
         db.execute("COMMIT")
         vacuum(db)
 
     @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.db, timeout=30)
+        """This thread's connection to the queue, committed when the outermost block ends.
+
+        One connection per thread and process, kept open: opening one per call made every call pay
+        for a connection, a schema read and a WAL checkpoint. A block opened inside another joins its
+        transaction rather than committing it early.
+        """
+        local = self._local
+        if getattr(local, "pid", None) != os.getpid():  # A forked child must not share the parent's.
+            local.db, local.depth, local.pid = sqlite3.connect(self.db, timeout=30), 0, os.getpid()
+            local.db.execute("PRAGMA synchronous=FULL")
+        db = local.db
+        local.depth += 1
         try:
-            db.execute("PRAGMA synchronous=FULL")
             yield db
-            db.commit()
+            if local.depth == 1:
+                db.commit()
         except BaseException:
-            db.rollback()
+            if local.depth == 1:
+                db.rollback()
             raise
         finally:
-            db.close()
+            local.depth -= 1
 
     @staticmethod
     def _event(db, job, detail):
@@ -247,7 +305,7 @@ class Store:
             id=batch_id,
             created_at=row[0],
             replayed=replayed,
-            jobs=[JobRecord.model_validate_json(row[0]) for row in rows],
+            jobs=[JobRecord.load(row[0]) for row in rows],
         )
 
     @classmethod
@@ -336,20 +394,19 @@ class Store:
                 "WHERE r.experiment=? ORDER BY r.number",
                 (str(folder),),
             ).fetchall()
-        return [JobRecord.model_validate_json(row[0]) for row in rows]
+        return [JobRecord.load(row[0]) for row in rows]
 
     def output_receipts(self, job_id) -> dict:
-        """Outputs already saved for a job: {remote name: {path in its run folder, bytes, sha256}}."""
+        """Outputs already saved for a job: {remote name: {bytes, sha256}}."""
         with self.connection() as db:
-            rows = db.execute(
-                "SELECT name,path,bytes,sha256 FROM outputs WHERE job_id=?", (job_id,)
-            ).fetchall()
-        return {name: dict(path=path, bytes=size, sha256=digest) for name, path, size, digest in rows}
+            rows = db.execute("SELECT name,bytes,sha256 FROM outputs WHERE job_id=?", (job_id,)).fetchall()
+        return {name: dict(bytes=size, sha256=digest) for name, size, digest in rows}
 
-    def record_output(self, job_id, name, *, path, bytes, sha256):
+    def record_output(self, job_id, name, *, bytes, sha256):
         with self.connection() as db:
             db.execute(
-                "INSERT OR REPLACE INTO outputs VALUES (?,?,?,?,?)", (job_id, name, path, bytes, sha256)
+                "INSERT OR REPLACE INTO outputs(job_id,name,bytes,sha256) VALUES (?,?,?,?)",
+                (job_id, name, bytes, sha256),
             )
 
     def dataset_copy(self, source) -> dict | None:
@@ -366,12 +423,13 @@ class Store:
 
     def meta(self, key, default=None):
         with self.connection() as db:
-            row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row[0] if row else default
+            return self.meta_value(db, key, default)
 
     def set_meta(self, key, value):
+        """Save a setting of the queue; an unchanged value is not written again."""
         with self.connection() as db:
-            db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, str(value)))
+            if self.meta_value(db, key) != str(value):
+                db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, str(value)))
 
     @contextmanager
     def download_claim(self, job_id):
@@ -466,7 +524,7 @@ class Store:
                 f"SELECT j.record FROM jobs j WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 [*args, limit, offset],
             ).fetchall()
-        return counts, [JobRecord.model_validate_json(row[0]) for row in rows]
+        return counts, [JobRecord.load(row[0]) for row in rows]
 
     def changes(self, *, after=0, batch_id=None, limit=20):
         """Coalesced current states, not historical records. Cursor and rows share a snapshot."""
@@ -489,14 +547,14 @@ class Store:
             more = len(rows) > limit
             rows = rows[:limit]
             cursor = rows[-1][0] if more else high
-        return cursor, more, [JobRecord.model_validate_json(row[1]) for row in rows]
+        return cursor, more, [JobRecord.load(row[1]) for row in rows]
 
     def get(self, job_id: str) -> JobRecord:
         with self.connection() as db:
             row = db.execute("SELECT record FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:
             raise KeyError(f"No job {job_id}")
-        return JobRecord.model_validate_json(row[0])
+        return JobRecord.load(row[0])
 
     def list(self, states=None, *, account=None, pool=None) -> list[JobRecord]:
         return self.page(states=states, account=account, pool=pool, limit=-1)[1]
@@ -515,7 +573,7 @@ class Store:
                 f"NOT IN ({','.join('?' * len(collected))}) ORDER BY created,id",
                 [*states, *collected],
             ).fetchall()
-        return [JobRecord.model_validate_json(row[0]) for row in rows]
+        return [JobRecord.load(row[0]) for row in rows]
 
     def forget(self, job_ids) -> list[str]:
         """Remove finished jobs' records, events and output receipts; return the IDs removed.
@@ -567,7 +625,7 @@ class Store:
             rows = db.execute(
                 f"SELECT record FROM jobs WHERE {where} ORDER BY created DESC,id DESC LIMIT ?", (limit,)
             ).fetchall()
-        return total, [JobRecord.model_validate_json(row[0]) for row in rows]
+        return total, [JobRecord.load(row[0]) for row in rows]
 
     def batch_positions(self, job_ids) -> dict[str, tuple[str, int]]:
         """Each listed job's batch and its place there: {job ID: (batch ID, position)}."""
@@ -586,7 +644,7 @@ class Store:
             row = db.execute("SELECT record FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)
-            job = JobRecord.model_validate_json(row[0])
+            job = JobRecord.load(row[0])
             if expected is not None and job.state not in expected:
                 return None
             previous = self._observable(job)

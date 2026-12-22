@@ -94,11 +94,12 @@ def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
     cursor = changes["cursor"]
     assert command("changes", "--batch", batch_id, "--after", cursor)["jobs"] == []
 
-    # Running: logs are a live snapshot and are re-read on every call.
+    # Running: logs are a live snapshot, reused for poll_seconds unless refreshed.
     train_id = batch["jobs"][1]["id"]
     assert command("logs", train_id)["live"]
     backend.live_text = "epoch 1\nepoch 2\n"
-    assert command("logs", train_id)["text"].endswith("epoch 2\n") and backend.live_calls == 2
+    assert command("logs", train_id)["text"] == "epoch 1\n" and backend.live_calls == 1
+    assert command("logs", train_id, "--refresh")["text"].endswith("epoch 2\n") and backend.live_calls == 2
 
     # Nothing has finished, so a short wait times out without an error exit.
     waited = command("wait", "--batch", batch_id, "--timeout", 0)

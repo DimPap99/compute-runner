@@ -2,15 +2,21 @@
 
 import json
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from compute_runner import Account, Config
+from compute_runner import Account, Client, Config, credentials
 from compute_runner.cli import app
+from compute_runner.cli.accounts import _placed
+from compute_runner.cli.common import save_settings
 from compute_runner.credentials import account_secrets, credentials_path, kaggle_secrets, login_secrets
 from compute_runner.providers import RemoteError
 from compute_runner.providers.kaggle import KaggleProvider, api_class
+from compute_runner.store import load_config
 
 from conftest import due
 
@@ -467,3 +473,38 @@ def test_doctor_says_where_each_login_comes_from_without_the_secrets(tmp_path, m
         "kaggle:alice": "credentials file: token",
         "kaggle:bob": "Kaggle's default (~/.kaggle, KAGGLE_*)",
     }
+
+
+def test_d13_concurrent_account_adds_keep_both_accounts(tmp_path, monkeypatch):
+    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
+    ctx = SimpleNamespace(obj={"client": Client()})
+    # Each read takes long enough that both adds would read before either writes, but for the locks.
+    load = credentials._load
+
+    def slow_load():
+        found = load()
+        time.sleep(0.1)
+        return found
+
+    monkeypatch.setattr(credentials, "_load", slow_load)
+
+    def add_secrets(user):
+        credentials.save_secrets(f"kaggle:{user}", {"token": f"KGAT_{user}"})
+
+    def add_account(user):
+        def accounts(saved):  # As account add places it, from the saved settings.
+            time.sleep(0.1)
+            _, placed = _placed(saved.accounts, "kaggle", user, limits={}, ssh={}, new_secrets=True)
+            return [account.model_dump() for account in placed]
+
+        save_settings(ctx, accounts=accounts)
+
+    # One file at a time: the adds would otherwise wait for each other at the first file's lock.
+    for step in (add_secrets, add_account):
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(step, ["alice", "bob"]))
+    monkeypatch.setattr(credentials, "_load", load)
+    assert sorted(account.id for account in load_config().accounts) == ["kaggle:alice", "kaggle:bob"]
+    assert account_secrets("kaggle:alice") == {"token": "KGAT_alice"}
+    assert account_secrets("kaggle:bob") == {"token": "KGAT_bob"}

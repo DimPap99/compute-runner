@@ -8,11 +8,11 @@ import time
 import uuid
 from pathlib import Path
 
-from .bundle import bundle_payload, describe, snapshot, snapshot_bundle
+from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapshot_bundle
 from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
 from .results import experiment_dir, outputs_dir, verified_checkpoint
-from .runtime import json_digest, safe_relative
+from .runtime import json_digest, safe_relative, verify_files
 from .store import Store, load_config, try_lock
 from .worker import Worker, collect_outputs
 
@@ -343,9 +343,29 @@ class Client:
         return self._new_job(spec, job.snapshot, target, self._same_experiment(job), job)
 
     def _check_saved(self, job):
+        """Make sure the job's saved bundles are there to run it again, rebuilding released ones."""
+        derived = job.derived_digests
         for bundle in [job.snapshot["source"], *job.snapshot["inputs"].values()]:
-            if not bundle_payload(self.config.state_dir, bundle["digest"]).is_file():
+            if bundle_payload(self.config.state_dir, bundle["digest"]).is_file():
+                continue
+            if bundle["digest"] not in derived:
                 raise ValueError("Saved bundle is missing; submit a new workload")
+            self._rebuild(job, bundle["digest"])
+
+    def _rebuild(self, job, digest):
+        """Make a released bundle again from the job outputs it came from (see bundle.release_bundle)."""
+        alias = next(alias for alias, bundle in job.snapshot["inputs"].items() if bundle["digest"] == digest)
+        reference = input_reference(job.spec.inputs[alias])[1]
+        found = self._job_output(reference)
+        root = found if found.is_dir() else found.parent
+        records = bundle_manifest(self.config.state_dir, digest)
+        try:
+            verify_files(root, records)
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                f"Input {alias} came from job:{reference}, whose files changed since; submit a new workload"
+            ) from error
+        snapshot_bundle(root, list(records), self.config.state_dir / "bundles")
 
     def continue_run(self, job_id, *, request_key: str | None = None, account: str | None = None):
         return self.continue_batch(job_id, request_key=request_key, account=account).jobs[0]

@@ -2,7 +2,7 @@
 
 ## Commands and settings
 
-`compute-runner account add` connects an account and its local scheduling limits; see [Accounts and failover](accounts.md). `compute-runner init` saves worker-wide settings: the failover policy, polling interval, results folder, dataset copies, [retention](#retention) and [strict mode](#strict-mode). Rerunning either command changes only the options you pass. `compute-runner doctor` checks the local configuration, where each account's login comes from and, for each account, remote quota information and active runs. Use `compute-runner doctor --offline` for local checks only.
+`compute-runner account add` connects an account and its local scheduling limits; see [Accounts and failover](accounts.md). `compute-runner init` saves worker-wide settings: the failover policy, polling interval, results folder, dataset copies, [retention](#retention) and [strict mode](#strict-mode). Rerunning either command changes only the options you pass. The configuration file holds only settings that were set, so a setting never set follows the current default, also after an upgrade; restoring a default (such as `init --retention-days 0`) removes the setting. `compute-runner doctor` checks the local configuration, where each account's login comes from and, for each account, remote quota information and active runs. Use `compute-runner doctor --offline` for local checks only.
 
 The worker runs as a `systemd --user` service, or in a terminal without systemd; local process locking uses `fcntl`. The service must be able to authenticate without an interactive shell, so keep credentials in the [credentials file](accounts.md#credentials) or Kaggle's standard locations. Credentials supplied only through temporary shell variables are not copied into the generated service unit.
 
@@ -46,6 +46,8 @@ compute-runner cleanup --older-than 30 --delete
 An item may go once every job using it has finished, more than `--older-than` days ago (default 7), with its outputs downloaded or not wanted. A bundle shared with an unfinished job stays. Remote items this queue did not create are reported as unknown and never deleted, and a run still running on an SSH machine is refused. Local snapshots stay unless `--include-snapshots` is given, because `retry` and `continue` need them. `--delete` asks for confirmation (`--yes` skips it) and deletes only the items reported as reclaimable.
 
 A job's record (kind `record`) goes last, with its launch notebook or run folder and the bundle datasets it used, and only in a cleanup that checked every account: once no record names them, remote items could not be recognized as this queue's again. A record that stays says why, such as `records go only in a cleanup that checks every account`. Removing records also removes their events and download receipts, and gives the space back to the file system. The job then no longer appears in `list` or `status`, and cannot be retried or continued. Its run folder, `job.json` and row in `runs.md` stay, and its run number is never given again. Replaying its request key is refused with `The jobs of request KEY were removed by cleanup; use a new key`.
+
+A file with several hard links is counted once, under the first item that holds it: a Kaggle upload folder's archive is a hard link to its snapshot's, so it adds nothing to the snapshot's size.
 
 Versions before 0.6 kept an unpacked copy of every snapshot beside its archive. Cleanup reports those copies (kind `unpacked`) as reclaimable at any age.
 
@@ -115,7 +117,7 @@ compute-runner service restart
 | Log redaction | Known credential formats and passwords in URLs | Also URL query strings, words after `Bearer`/`Basic`, and values of fields named like tokens, keys, secrets, or passwords. This can hide ordinary text such as `num_tokens=512` |
 | Output downloads | Environment proxy, certificate, and `.netrc` settings apply; redirects are followed | Environment settings are ignored; every URL and redirect must be HTTPS on port 443 to a public address |
 
-Error messages saved with jobs always receive the strict redaction, because they can contain signed download URLs. Logs cached before a change keep their previous redaction until fetched again with `compute-runner agent logs JOB_ID --refresh`. Source credential screening and the nonsecret `env` checks apply in both modes.
+Error messages saved with jobs always receive the strict redaction, because they can contain signed download URLs. Logs saved before a change, private copies and the `run.log` of downloaded runs, keep their previous redaction; `compute-runner agent logs JOB_ID --refresh` reads a log again with the current one. Source credential screening and the nonsecret `env` checks apply in both modes.
 
 ## Failure handling
 
@@ -163,7 +165,7 @@ Default locations:
 | `~/.local/share/compute-runner/queue.sqlite3` | Jobs, batches, request receipts, each job's latest event, run numbers, downloaded-file receipts, and dataset copies |
 | `~/.local/share/compute-runner/bundles/DIGEST/payload.zip` | Immutable source, input, and dataset-copy snapshots, each one archive |
 | `~/.local/share/compute-runner/uploads/DIGEST/` | Kaggle bundle datasets: the files uploaded (`dataset/`) and each account's creation receipts |
-| `~/.local/share/compute-runner/logs/JOB_ID.log` | Logs fetched from providers; a finished job with downloaded outputs is read from its `run.log` instead |
+| `~/.local/share/compute-runner/logs/JOB_ID.log` | Logs fetched from providers, and live snapshots reused for the polling interval; once a job's download saves its `run.log`, that is read instead and the copy is deleted |
 | `~/.local/share/compute-runner/accounts.json` | Each account's last run discovery and GPU quota, written by the worker |
 | `~/.local/share/compute-runner/jobs/JOB_ID/` | Staged launch packages and the job's download lock |
 | `~/.local/share/compute-runner/results/JOB_ID/` | Results of jobs saved before run folders |

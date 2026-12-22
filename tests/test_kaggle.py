@@ -1,3 +1,5 @@
+import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -59,7 +61,7 @@ def test_download_pages_filters_and_verified_reuse(tmp_path):
     sink = OutputSink(tmp_path, patterns=["*.txt"])
     receipts = download_outputs(pages, sink, get=get)
     assert set(receipts) == {"one.txt", "nested/two.txt"}
-    assert receipts["one.txt"]["path"] == "working/one.txt"
+    assert (tmp_path / "working/one.txt").is_file() and set(receipts["one.txt"]) == {"bytes", "sha256"}
     assert (tmp_path / "run.log").read_text() == "log content"
     assert len(calls) == 2
     download_outputs(pages, sink, get=get)
@@ -473,18 +475,115 @@ def test_dataset_inventory_failure_after_403_stays_retryable(tmp_path):
     assert error.value.kind == "transient"
 
 
-def test_push_accepts_bare_slug_and_saves_receipt(tmp_path):
-    import json
+def saved_bundle(state_dir, digest):
+    archive = state_dir / "bundles" / digest / "payload.zip"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"example")
+    return archive
+
+
+def not_found(*args, **kwargs):
+    response = requests.Response()
+    response.status_code = 404
+    raise requests.HTTPError("Not found", response=response)
+
+
+def test_d13_the_dataset_link_is_removed_once_kaggle_accepts_it(tmp_path):
+    digest = "a" * 64
+    archive = saved_bundle(tmp_path, digest)
+    staged = tmp_path / "uploads" / digest / "dataset"
+    answers = [
+        requests.ConnectionError("upload interrupted"),
+        Obj(status="Error", error="Dataset storage limit exceeded", url=None),
+        Obj(status="Ok", error=None, url="https://www.kaggle.com/datasets/tester/data"),
+    ]
+    uploads = []
+
+    def create(folder, **kwargs):
+        uploads.append((folder, os.stat(Path(folder) / "payload.zip").st_ino))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     backend = KaggleProvider(Account(user="tester"), tmp_path)
+    backend._api = Obj(dataset_status=not_found, dataset_create_new=create)
+    # Neither an interrupted nor a refused creation removes the link: a retry uploads it from the same path.
+    for kind in ("transient", "storage"):
+        with pytest.raises(RemoteError) as error:
+            backend.ensure_bundle({"digest": digest})
+        assert error.value.kind == kind and archive.stat().st_nlink == 2
+    assert backend.ensure_bundle({"digest": digest}) is None
+    assert uploads == [(str(staged), archive.stat().st_ino)] * 3
+    # Accepted: the receipts stay, the link goes, and the archive has one name again.
+    assert sorted(path.name for path in staged.parent.iterdir()) == [
+        "accepted-create-tester.json",
+        "create-receipt.json",
+    ]
+    assert archive.stat().st_nlink == 1
+    # Still processing on Kaggle: it waits without uploading again.
+    assert backend.ensure_bundle({"digest": digest}) is None and len(uploads) == 3
+
+
+def test_d13_kaggle_bundle_readiness_is_checked_once_per_account(tmp_path):
+    asked, processing = [], {"tester/kgr-b-" + "b" * 40}
+
+    def status(ref):
+        asked.append(ref)
+        return "processing" if ref in processing else "ready"
+
+    deleting = Obj(datasets=Obj(dataset_api_client=Obj(delete_dataset=lambda request: Obj(error=""))))
+
+    def backend(owner):
+        provider = KaggleProvider(Account(user=owner), tmp_path)
+        provider._api = Obj(
+            dataset_status=status, build_kaggle_client=lambda: contextlib.nullcontext(deleting)
+        )
+        return provider
+
+    first, second = backend("tester"), backend("second")
+    for _ in range(3):
+        for provider in (first, second):
+            for digest in ("a" * 64, "b" * 64):
+                provider.ensure_bundle({"digest": digest})
+    # Once per account for a ready dataset; one still processing is asked about each time.
+    ready = ["tester/kgr-b-" + "a" * 40, "second/kgr-b-" + "a" * 40, "second/kgr-b-" + "b" * 40]
+    assert sorted(asked) == sorted(ready + ["tester/kgr-b-" + "b" * 40] * 3)
+    processing.clear()
+    assert first.ensure_bundle({"digest": "b" * 64}) == "tester/kgr-b-" + "b" * 40 + "/1"
+    # Deleting a dataset forgets that it was ready, on that account only.
+    first.bundles.delete("tester/kgr-b-" + "a" * 40)
+    asked.clear()
+    for provider in (first, second):
+        for digest in ("a" * 64, "b" * 64):
+            provider.ensure_bundle({"digest": digest})
+    assert asked == ["tester/kgr-b-" + "a" * 40]
+    # A cleanup in another process deletes the dataset's acceptance receipt with it; the worker notices.
+    worker, cli = backend("tester"), backend("tester")
+    receipt = worker.bundles._accepted_path("b" * 64)
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(json.dumps({"ref": "tester/kgr-b-" + "b" * 40}))
+    worker.ensure_bundle({"digest": "b" * 64})
+    cli.bundles.delete("tester/kgr-b-" + "b" * 40)
+    asked.clear()
+    worker.ensure_bundle({"digest": "b" * 64})
+    assert asked == ["tester/kgr-b-" + "b" * 40]
+
+
+def test_d13_a_kaggle_attempt_folder_holds_only_what_the_push_reads(setup):
+    client, backend, spec = setup
+    job = client.submit(spec)
+    backend.stage(job, 1)
+    folder = backend.attempt_folder(job, 1)
     backend._api = Obj(
         kernels_push=lambda *a, **k: Obj(
             error=None, kernel_id=9, ref="job", version_number=1, url="https://www.kaggle.com/code/tester/job"
         ),
         parse_kernel_string=lambda ref: (*ref.split("/"), None),
     )
-    assert backend.push(tmp_path, timeout_seconds=60)["ref"] == "tester/job"
-    assert json.loads((tmp_path / "push-receipt.json").read_text())["kernel_id"] == 9
+    # The adapter's own push, which the simulated account replaces.
+    assert KaggleProvider.push(backend, folder, timeout_seconds=60)["ref"] == "tester/job"
+    assert sorted(path.name for path in folder.iterdir()) == ["kernel-metadata.json", "workload.py"]
 
 
 def test_persisted_log_events_are_readable():

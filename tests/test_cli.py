@@ -131,8 +131,36 @@ def test_one_off_state_dir_is_not_saved_and_dry_run_checks_the_account(tmp_path,
     result = runner.invoke(app, ["--state-dir", str(scratch), "account", "add", "kaggle", "tester"])
     assert result.exit_code == 0, result.output
     saved = json.loads((tmp_path / "config/config.json").read_text())
-    assert saved["state_dir"] == str((tmp_path / "state").resolve())
+    assert "state_dir" not in saved
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
     result = runner.invoke(app, ["--json", "submit", str(script), "--dry-run", "--timeout", "90000"])
     assert result.exit_code != 0 and "43200" in str(result.exception)
+
+
+def test_d4_config_saves_only_settings_the_user_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
+    runner = CliRunner()
+    path = tmp_path / "config/config.json"
+
+    def run(*args):
+        result = runner.invoke(app, ["--json", *args])
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(path.read_text())
+
+    assert list(run("account", "add", "kaggle", "tester")) == ["accounts"]
+    results = str(tmp_path / "runs")
+    saved = run("init", "--poll-seconds", "10", "--results-dir", results)
+    assert saved == {"accounts": saved["accounts"], "poll_seconds": 10, "results_dir": results}
+    # Restoring a default removes the setting, so a later change of the default reaches this user.
+    assert "results_dir" not in run("init", "--results-dir", "")
+    # A file an earlier version wrote keeps what it holds, including the defaults it saved.
+    earlier = {"failover": "ask", "discovery_seconds": 300.0, "state_dir": str(tmp_path / "state")}
+    path.write_text(json.dumps(earlier))
+    assert run("init", "--strict") == earlier | {"strict": True}
+    # Settings of single-account versions are kept in their current form, so removing stays removed.
+    path.write_text(json.dumps({"owner": "alice", "cpu_limit": 2}))
+    assert run("init", "--strict") == {"accounts": [{"user": "alice", "cpu_limit": 2}], "strict": True}
+    assert run("account", "remove", "kaggle:alice")["accounts"] == []
+    assert Client().config.accounts == []

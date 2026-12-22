@@ -14,7 +14,6 @@ import requests
 from ...credentials import credentials_path, login_secrets
 from ...models import Account, JobRecord, JobSpec
 from ...security import redact_secrets
-from ...store import atomic_json
 from .. import RemoteError, classify, http_code, paginate, remote_error
 from ..base import Artifact, Provider
 from ..downloads import download_outputs
@@ -172,13 +171,6 @@ class KaggleProvider(Provider):
             )
         if not response.ref or not response.kernel_id:
             raise RemoteError("Kaggle returned no accepted kernel identity", "uncertain")
-        receipt = {
-            "ref": response.ref,
-            "url": response.url.split("?")[0] if response.url else None,
-            "kernel_id": response.kernel_id,
-            "version": response.version_number,
-        }
-        atomic_json(Path(folder) / "push-receipt.json", receipt)
         owner, slug, version = self.api.parse_kernel_string(self._pushed_ref(response.ref))
         return dict(
             ref=f"{owner}/{slug}", version=response.version_number or (int(version) if version else None)

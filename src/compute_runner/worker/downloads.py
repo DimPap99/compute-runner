@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 
+from ..logcache import downloaded_log
 from ..models import COLLECTED, JobRecord
 from ..providers import safe_message
 from ..results import JobOutputs
@@ -16,7 +17,10 @@ logger = logging.getLogger(__name__)
 
 
 def collect_outputs(store, provider, job_id, *, strict=False):
-    """Download a terminated run's outputs into its run folder; one collector per job at a time."""
+    """Download a terminated run's outputs into its run folder; one collector per job at a time.
+
+    The run.log it saves replaces a private copy of the log fetched before (see logcache).
+    """
     job = store.get(job_id)
     if not job.remote_ref or not job.terminal:
         raise ValueError("Outputs may be collected after a submitted run terminates")
@@ -32,7 +36,6 @@ def collect_outputs(store, provider, job_id, *, strict=False):
                 atomic_json(
                     job.result_dir / "provenance.json", redacted_env_record(updated.model_dump(mode="json"))
                 )
-            return updated
         except Exception as error:
             store.update(
                 job_id,
@@ -43,6 +46,8 @@ def collect_outputs(store, provider, job_id, *, strict=False):
                 download_retry_at=time.time() + min(60 * 2**job.download_failures, 3600),
             )
             raise
+        downloaded_log(store.root, updated)
+        return updated
 
 
 class DownloadScheduler(Component):

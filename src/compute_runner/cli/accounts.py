@@ -249,22 +249,27 @@ def account_add(
         if provider == "kaggle"
         else _ssh_secrets(user, key, password_file, enter_password)
     )
-    account, accounts = _placed(
-        client(ctx).config.accounts,
-        provider,
-        user,
-        default=default,
-        limits=dict(cpu_limit=cpu_limit, gpu_limit=gpu_limit),
-        ssh=dict(host=host, port=port, username=login, workdir=workdir, python=python),
-        new_secrets=secrets is not None,
-    )
+
+    def placed(config):
+        return _placed(
+            config.accounts,
+            provider,
+            user,
+            default=default,
+            limits=dict(cpu_limit=cpu_limit, gpu_limit=gpu_limit),
+            ssh=dict(host=host, port=port, username=login, workdir=workdir, python=python),
+            new_secrets=secrets is not None,
+        )
+
+    account, _ = placed(client(ctx).config)  # Checked before anything is saved.
     result = dict(account=account.id)
     if secrets is not None:
         result["credentials_file"] = str(save_secrets(account.id, secrets))
-    config = save_settings(ctx, accounts=[a.model_dump() for a in accounts])
+    # Placed again in the saved settings, under their lock, so a concurrent change is kept.
+    config = save_settings(ctx, accounts=lambda saved: [a.model_dump() for a in placed(saved)[1]])
     result["accounts"] = [a.id for a in config.accounts]
     if trust_new_host:
-        result["host_key"] = connect(account, config).trust_host()
+        result["host_key"] = connect(config.account(account.id), config).trust_host()
     output(ctx).emit(result)
 
 
@@ -280,7 +285,7 @@ def account_remove(ctx: typer.Context, account_id: str):
     if busy:
         raise ValueError(f"{busy} unfinished jobs use {account.id}; move, cancel or finish them first")
     config = save_settings(
-        ctx, accounts=[a.model_dump() for a in found.config.accounts if a.id != account.id]
+        ctx, accounts=lambda saved: [a.model_dump() for a in saved.accounts if a.id != account.id]
     )
     save_secrets(account.id, None)  # Its key, password or token is forgotten with it.
     output(ctx).emit(dict(removed=account.id, accounts=[a.id for a in config.accounts]))
@@ -328,25 +333,31 @@ def account_import(
     """
     sealed = envelope(path)
     export = unseal(sealed, _secret_input("Passphrase of the export"))
-    accounts = client(ctx).config.accounts
-    known = {a.id.casefold() for a in accounts}
-    placed = []
-    for entry in export.accounts:  # All are checked before anything is saved.
-        settings = entry.account
-        ssh = settings.ssh.model_dump(exclude={"key", "password_file"}) if settings.ssh else {}
-        account, accounts = _placed(
-            accounts,
-            settings.provider,
-            settings.user,
-            limits=dict(cpu_limit=settings.cpu_limit, gpu_limit=settings.gpu_limit),
-            ssh=ssh,
-            new_secrets=bool(entry.secrets),
-        )
-        placed.append((account, entry))
+
+    def merged(config) -> tuple[list[Account], list]:
+        """The accounts with the export's placed, and each placed account with its entry."""
+        accounts, placed = config.accounts, []
+        for entry in export.accounts:
+            settings = entry.account
+            ssh = settings.ssh.model_dump(exclude={"key", "password_file"}) if settings.ssh else {}
+            account, accounts = _placed(
+                accounts,
+                settings.provider,
+                settings.user,
+                limits=dict(cpu_limit=settings.cpu_limit, gpu_limit=settings.gpu_limit),
+                ssh=ssh,
+                new_secrets=bool(entry.secrets),
+            )
+            placed.append((account, entry))
+        return accounts, placed
+
+    known = {a.id.casefold() for a in client(ctx).config.accounts}
+    _, placed = merged(client(ctx).config)  # All are checked before anything is saved.
     for account, entry in placed:
         if entry.secrets:
             install_secrets(account.id, entry.secrets)
-    config = save_settings(ctx, accounts=[a.model_dump() for a in accounts])
+    # Merged again into the saved settings, under their lock, so a concurrent change is kept.
+    config = save_settings(ctx, accounts=lambda saved: [a.model_dump() for a in merged(saved)[0]])
     ids = [account.id for account, _ in placed]
     result = dict(
         added=[i for i in ids if i.casefold() not in known],

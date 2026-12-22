@@ -1,4 +1,6 @@
+import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -438,3 +440,30 @@ def test_following_a_job_before_its_launch_waits_for_it(setup, monkeypatch):
     client.cancel(cancelled.id)
     with pytest.raises(ValueError, match=r"not been submitted yet \(cancelled\)"):
         list(client.logs(cancelled.id, follow=True))
+
+
+def test_d13_an_idle_worker_cycle_writes_only_its_heartbeat(setup, monkeypatch):
+    client, backend, spec = setup
+    job = client.submit(spec)
+    worker = client.worker()
+    worker.tick()
+    backend.remote[client.get(job.id).remote_ref]["state"] = "COMPLETE"
+    due(client, job.id)
+    worker.tick()
+    assert client.get(job.id).download_state == "complete"
+    replaced = []
+    replace = os.replace
+
+    def recording(source, target, **options):
+        replaced.append(Path(target).name)
+        return replace(source, target, **options)
+
+    # Every atomic write ends in a rename.
+    monkeypatch.setattr(os, "replace", recording)
+    worker.tick()
+    assert replaced == ["worker.json"]
+    # A cycle of the running worker too; stopping it then writes the heartbeat that says so.
+    replaced.clear()
+    monkeypatch.setattr(worker.stop_event, "wait", lambda timeout: worker.stop_event.set())
+    worker.run()
+    assert replaced == ["worker.json", "worker.json"]

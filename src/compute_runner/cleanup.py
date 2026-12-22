@@ -144,24 +144,27 @@ class Cleanup:
 
     def _local(self) -> list[Item]:
         found = []
+        # Each file counts once, under the first item that holds it: a Kaggle upload folder's
+        # archive is a hard link to its bundle's.
+        seen = set()
         for folder, kind in LOCAL_KINDS.items():
             parent = self.state_dir / folder
             for path in sorted(parent.iterdir()) if parent.is_dir() else []:
                 if path.name.startswith("."):
                     continue
-                item = self._judge_local(kind, path)
-                found.append(item)
-                if kind == "snapshot" and (unpacked := self._unpacked(path)):
-                    item.bytes -= unpacked.bytes
+                # Measured first, so its bundle is counted without it.
+                unpacked = self._unpacked(path, seen) if kind == "snapshot" else None
+                found.append(self._judge_local(kind, path, seen))
+                if unpacked:
                     found.append(unpacked)
         return found
 
-    def _unpacked(self, bundle: Path) -> Item | None:
+    def _unpacked(self, bundle: Path, seen: set) -> Item | None:
         """The unpacked copy an earlier version kept beside a bundle's archive, which holds every file."""
         unpacked = bundle / "files"
         if not (unpacked.is_dir() and (bundle / PAYLOAD).is_file()):
             return None
-        size, modified = tree_size(unpacked)
+        size, modified = tree_size(unpacked, seen)
         name = unpacked.relative_to(self.state_dir).as_posix()
         return Item("local", UNPACKED, name, size, modified, RECLAIMABLE, f"a copy of its {PAYLOAD}")
 
@@ -208,8 +211,8 @@ class Cleanup:
             return Verdict(KEPT, f"its {kept.kind} on {kept.location} stays: {kept.reason}", job.id)
         return verdict
 
-    def _judge_local(self, kind: str, path: Path) -> Item:
-        size, modified = tree_size(path)
+    def _judge_local(self, kind: str, path: Path, seen: set) -> Item:
+        size, modified = tree_size(path, seen)
         if kind == "snapshot":
             verdict = self._snapshot(path.name, modified)
         elif kind == "upload":

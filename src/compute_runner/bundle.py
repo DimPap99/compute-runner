@@ -13,12 +13,16 @@ import nbformat
 import pathspec
 
 from .models import JobSpec
-from .runtime import MANIFEST, json_digest, manifest_records, safe_relative, verify_files
-from .security import detected_secret, secret_filename
-from .store import json_bytes
+from .runtime import MANIFEST, file_digest, json_digest, manifest_records, safe_relative, verify_files
+from .security import SCREEN_VERSION, detected_secret, secret_filename
+from .store import atomic_write, json_bytes, sync_folder
 
 # The archive of every bundle; see BundleWriter.
 PAYLOAD = "payload.zip"
+# Beside it: the version of the secret screen that checked the files, and the manifest a bundle
+# keeps once its archive is released (see release_bundle).
+SCREENED = "screened"
+RELEASED = "manifest.json"
 
 PROTECTED = {
     ".git",
@@ -243,12 +247,52 @@ def bundle_files(state_dir: Path, digest: str, names) -> dict[str, bytes]:
         return {name: archive.read(name) for name in names}
 
 
+def bundle_manifest(state_dir: Path, digest: str) -> dict:
+    """A saved bundle's file records, {name: {"sha256", "size"}}, checked against its digest.
+
+    The one copy of a bundle's file list: read from its archive, or from the manifest it kept when
+    its archive was released.
+    """
+    folder = state_dir / "bundles" / digest
+    try:
+        return _archived_records(folder, digest)
+    except FileNotFoundError:
+        return manifest_records(json.loads((folder / RELEASED).read_bytes()), digest)
+
+
+def release_bundle(state_dir: Path, digest: str) -> int:
+    """Delete a bundle's archive whose files can be made again from where they came; bytes freed.
+
+    Only for bundles made from another job's downloaded outputs. The manifest stays, so that the
+    bundle can be rebuilt and checked to hold the same files (see Client).
+    """
+    folder = state_dir / "bundles" / digest
+    payload = folder / PAYLOAD
+    size = payload.stat().st_size
+    atomic_write(folder / RELEASED, _manifest_bytes(digest, _archived_records(folder, digest)))
+    payload.unlink()
+    return size
+
+
+def _archived_records(folder: Path, digest: str) -> dict:
+    with zipfile.ZipFile(folder / PAYLOAD) as archive:
+        return manifest_records(json.loads(archive.read(MANIFEST)), digest)
+
+
+def _manifest_bytes(digest: str, records: dict) -> bytes:
+    return json_bytes(dict(schema_version=1, digest=digest, files=records))
+
+
 class BundleWriter:
     """Writes immutable, content-addressed bundles: bundle_root/DIGEST/payload.zip.
 
     Files go straight into the archive, which is byte-for-byte reproducible; no unpacked copy is
     kept. screen rejects files containing recognizable credentials; copies of provider datasets,
     which are already on the provider, are not screened. notebooks clears notebooks' outputs.
+
+    The files are hashed first. A bundle already saved with that digest, and screened by this
+    version of the screen when this writer screens, is reused without screening or archiving
+    again: most submissions repeat code and data that are already saved.
     """
 
     def __init__(self, bundle_root: Path, *, notebooks=False, screen=True):
@@ -257,23 +301,52 @@ class BundleWriter:
         self.screen = screen
 
     def write(self, root: Path, files: list) -> dict:
+        # In name order, so the same files always make the same archive.
+        names = sorted(Path(relative).as_posix() for relative in files)
+        records = {name: self._record(root / name) for name in names}
+        digest = json_digest(records)
+        if not self._reusable(digest):
+            self._build(root, names, records, digest)
+        return dict(digest=digest, bytes=sum(record["size"] for record in records.values()), files=records)
+
+    def _record(self, original: Path) -> dict:
+        """A file's record as the archive will hold it: a notebook cleared of its outputs."""
+        cleaned = self._cleaned(original)
+        if cleaned is None:
+            return {"sha256": file_digest(original), "size": original.stat().st_size}
+        return {"sha256": hashlib.sha256(cleaned).hexdigest(), "size": len(cleaned)}
+
+    def _reusable(self, digest: str) -> bool:
+        """Whether a saved archive holds these files, screened by this screen if this writer screens.
+
+        Its manifest is checked against the digest; the file contents are verified wherever a
+        bundle is unpacked (runtime.verify_files).
+        """
+        folder = self.bundle_root / digest
+        if self.screen and _text(folder / SCREENED) != SCREEN_VERSION:
+            return False
+        try:
+            _archived_records(folder, digest)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            return False
+        return True
+
+    def _build(self, root: Path, names: list[str], records: dict, digest: str) -> None:
         self.bundle_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.TemporaryDirectory(prefix=".building-", dir=self.bundle_root) as temporary:
-            stage = Path(temporary)
-            with zipfile.ZipFile(stage / PAYLOAD, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                # In name order, so the same files always make the same archive.
-                records = {
-                    name: self._copy(root / name, archive, name)
-                    for name in sorted(Path(relative).as_posix() for relative in files)
-                }
-                digest = json_digest(records)
-                manifest = json_bytes(dict(schema_version=1, digest=digest, files=records))
+            payload = Path(temporary) / PAYLOAD
+            with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for name in names:
+                    if self._copy(root / name, archive, name) != records[name]:
+                        raise ValueError(f"File changed during snapshot; submit again: {root / name}")
+                manifest = _manifest_bytes(digest, records)
                 with archive.open(_archive_entry(MANIFEST, len(manifest)), "w") as target:
                     target.write(manifest)
-            with (stage / PAYLOAD).open("rb") as written:
+            with payload.open("rb") as written:
                 os.fsync(written.fileno())
-            self._publish(stage, digest)
-        return dict(digest=digest, bytes=sum(record["size"] for record in records.values()), files=records)
+            self._publish(payload, digest)
+        if self.screen:
+            atomic_write(self.bundle_root / digest / SCREENED, SCREEN_VERSION.encode())
 
     def _copy(self, original: Path, archive: zipfile.ZipFile, name: str) -> dict:
         """Add one file to the archive, screened; it must not change meanwhile. Returns its record."""
@@ -320,16 +393,24 @@ class BundleWriter:
         if self.screen and (kind := detected_secret(data)):
             raise ValueError(f"Detected {kind} in {name}; remove or exclude that credential")
 
-    def _publish(self, stage: Path, digest: str) -> None:
-        """Move the finished bundle into place; one that already exists is kept, as it is identical."""
-        target = self.bundle_root / digest
-        if target.exists():
-            return
-        try:
-            os.rename(stage, target)
-        except OSError:
-            if not target.exists():
-                raise
+    def _publish(self, payload: Path, digest: str) -> None:
+        """Move a finished archive into place, replacing a released or damaged one.
+
+        Archives are reproducible, so one replaced meanwhile by another writer has the same bytes,
+        and a reader that has it open keeps reading the file it opened.
+        """
+        folder = self.bundle_root / digest
+        folder.mkdir(exist_ok=True, mode=0o700)
+        os.replace(payload, folder / PAYLOAD)
+        (folder / RELEASED).unlink(missing_ok=True)
+        sync_folder(folder)
+
+
+def _text(path: Path) -> str | None:
+    try:
+        return path.read_text()
+    except OSError:
+        return None
 
 
 def _archive_entry(name: str, size: int) -> zipfile.ZipInfo:

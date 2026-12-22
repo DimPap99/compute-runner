@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import typer
 
 from ..client import Client
 from ..models import Config, checked_states
-from ..store import atomic_json, config_path, load_config
+from ..store import atomic_json, config_path, file_lock
 from .output import Output
 
 
@@ -39,15 +42,31 @@ def selected(ctx: typer.Context, values, *, batch=None, account=None, states=Non
 
 
 def save_settings(ctx: typer.Context, *, unset=(), **changes) -> Config:
-    """Validate and persist configuration; fields that are not changed keep their current values.
+    """Validate and save the settings a command changes; the file keeps the others as it holds them.
 
-    unset names fields restored to their defaults.
+    The file holds only settings someone set, so a changed default reaches existing users; unset
+    names settings removed from it, so their defaults apply again. A change may be a function of
+    the saved settings (a Config). The file is read, changed and written under its lock, so a
+    change computed that way keeps another command's concurrent change.
     """
-    changes = {key: value for key, value in changes.items() if value is not None} | dict.fromkeys(unset)
-    # The saved file, not this invocation's configuration: a one-off --state-dir must not persist.
-    config = Config.model_validate(load_config().model_dump() | changes)
-    atomic_json(config_path(), config.model_dump(mode="json"))
+    changes = {key: value for key, value in changes.items() if value is not None}
+    path = config_path()
+    with file_lock(path):
+        # The saved file, not this invocation's configuration: a one-off --state-dir must not persist.
+        saved = {key: value for key, value in _saved_settings(path).items() if key not in unset}
+        current = Config.model_validate(saved)
+        changes = {key: value(current) if callable(value) else value for key, value in changes.items()}
+        config = Config.model_validate(saved | changes)
+        atomic_json(path, saved | config.model_dump(mode="json", include=set(changes)), if_changed=True)
     if client(ctx).worker_health()["running"]:
         # The worker reads configuration when it starts; stderr keeps --json output parseable.
         typer.echo("Restart the worker to apply this change: compute-runner service restart", err=True)
     return config
+
+
+def _saved_settings(path: Path) -> dict:
+    """The settings the file holds, with those of older versions in their current form."""
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(saved, dict):
+        raise ValueError(f"{path} must hold a JSON object of settings")
+    return Config.upgrade(saved)

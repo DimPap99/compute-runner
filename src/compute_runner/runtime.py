@@ -40,19 +40,29 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def tree_size(path):
-    """(bytes, latest change) of a file, or of every file below a folder; links are not followed."""
+def tree_size(path, seen=None):
+    """(bytes, latest change) of a file, or of every file below a folder; links are not followed.
+
+    A file with several hard links takes its space once, so it counts once: seen holds the
+    (device, inode) of the files counted so far. Pass one set to several calls whose trees share files.
+    """
+    seen = set() if seen is None else seen
     stat = os.lstat(path)
-    size, latest = (0 if os.path.isdir(path) else stat.st_size), stat.st_mtime
-    if os.path.isdir(path) and not os.path.islink(path):
-        for current, _dirs, files in os.walk(path):
-            for name in files:
-                try:
-                    found = os.lstat(os.path.join(current, name))
-                except OSError:  # Gone meanwhile.
-                    continue
+    size, latest = 0, stat.st_mtime
+    if not os.path.isdir(path):  # Measured as a folder holding only this file.
+        tree = [(os.path.dirname(path), [], [os.path.basename(path)])]
+    else:
+        tree = [] if os.path.islink(path) else os.walk(path)
+    for current, _dirs, files in tree:
+        for name in files:
+            try:
+                found = os.lstat(os.path.join(current, name))
+            except OSError:  # Gone meanwhile.
+                continue
+            if (found.st_dev, found.st_ino) not in seen:
+                seen.add((found.st_dev, found.st_ino))
                 size += found.st_size
-                latest = max(latest, found.st_mtime)
+            latest = max(latest, found.st_mtime)
     return size, latest
 
 

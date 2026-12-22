@@ -83,7 +83,8 @@ class DiscoveryFile:
         )
 
     def save(self, found: dict[str, Discovery]) -> None:
-        atomic_json(self.path, {account: asdict(item) for account, item in found.items()})
+        """Writes only a change: the worker saves every cycle, but discoveries are minutes apart."""
+        atomic_json(self.path, {account: asdict(item) for account, item in found.items()}, if_changed=True)
 
 
 class Capacity:

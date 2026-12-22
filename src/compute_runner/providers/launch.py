@@ -10,7 +10,7 @@ from pathlib import Path
 import nbformat
 
 from .. import runtime
-from ..bundle import bundle_files
+from ..bundle import bundle_files, bundle_manifest
 from ..models import JobRecord
 
 
@@ -20,15 +20,11 @@ def inline_project(snapshot: dict, state_dir: Path) -> dict | None:
     Keep every snapshotted file and its hash. Large projects retain dataset
     transport; code-only projects need no asynchronous dataset creation.
     """
-    files = snapshot["source"].get("files", {})
-    if (
-        snapshot.get("single_file")
-        or snapshot.get("kind") != "script"
-        or not files
-        or sum(record["size"] for record in files.values()) > 2_000_000
-    ):
+    source = snapshot["source"]
+    if snapshot.get("single_file") or snapshot.get("kind") != "script" or source["bytes"] > 2_000_000:
         return None
-    saved = bundle_files(state_dir, snapshot["source"]["digest"], files)
+    files = bundle_manifest(state_dir, source["digest"])
+    saved = bundle_files(state_dir, source["digest"], files)
     embedded = {name: base64.b64encode(gzip.compress(data, mtime=0)).decode() for name, data in saved.items()}
     if len(json.dumps({"inline_gzip": embedded, "source_files": files})) > 700_000:
         return None
@@ -58,8 +54,9 @@ def launch_config(job: JobRecord, state_dir: Path, inputs: dict, **location) -> 
     )
     if snapshot["single_file"]:
         # Directory bundles carry their own manifest; only embedded files need their checksums here.
-        saved = bundle_files(state_dir, source["digest"], source["files"])
-        config["source_files"] = source["files"]
+        files = bundle_manifest(state_dir, source["digest"])
+        saved = bundle_files(state_dir, source["digest"], files)
+        config["source_files"] = files
         if snapshot["kind"] == "notebook":
             # Notebook cells are also in the launcher. Compress the preserved
             # original so that embedding it does not double the kernel source
@@ -70,7 +67,7 @@ def launch_config(job: JobRecord, state_dir: Path, inputs: dict, **location) -> 
         else:
             config["inline"] = {name: base64.b64encode(data).decode() for name, data in saved.items()}
     elif (embedded := inline_project(snapshot, state_dir)) is not None:
-        config["source_files"] = source["files"]
+        config["source_files"] = bundle_manifest(state_dir, source["digest"])
         config["inline_gzip"] = embedded
     return config
 

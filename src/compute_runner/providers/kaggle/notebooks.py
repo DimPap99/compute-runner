@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from ...models import JobRecord
-from ...security import redacted_env_record
 from ...store import atomic_json
 from ..base import Provider
 from ..launch import launch_config, write_launcher
@@ -18,7 +17,6 @@ def prepare_kernel(job: JobRecord, ref: str, folder: Path, state_dir: Path) -> P
     config = launch_config(job, state_dir, _inputs(job), source_ref=job.upload_refs.get("source"))
     code_file = write_launcher(job, config, folder, state_dir)
     atomic_json(folder / "kernel-metadata.json", _metadata(job, ref, code_file))
-    atomic_json(folder / "provenance.json", redacted_env_record(job.model_dump(mode="json")))
     return folder
 
 

@@ -109,9 +109,9 @@ compute-runner agent logs JOB_ID --tail 50 --max-bytes 8192
 compute-runner agent logs JOB_ID --refresh
 ```
 
-While a submitted job is unfinished, every call reads a live snapshot, and the response has `live: true`. Kaggle stores a session's log only after it ends, so on Kaggle the snapshot comes from its log stream, which replays the log from the start and is read for at most 20 seconds (5 when idle). On an SSH machine it is the end of the run's log file.
+While a submitted job is unfinished, a call reads a live snapshot, and the response has `live: true`. Kaggle stores a session's log only after it ends, so on Kaggle the snapshot comes from its log stream, which replays the log from the start and is read for at most 20 seconds (5 when idle). On an SSH machine it is the end of the run's log file. The snapshot is saved as the job's private copy, and calls within the worker's polling interval (`poll_seconds`, 30 seconds by default) read it again with `fetched: false`, since the worker checks the run no more often. `--refresh` always reads a new one.
 
-A finished job whose outputs are downloaded is read from the `run.log` in its run folder, without a remote call. For another finished job, the first call fetches the stored log and saves a private local copy. Later calls read that copy unless `--refresh` is supplied, which always fetches into the private copy, or the job has finished since the copy was saved. A failed refresh preserves the existing copy.
+A finished job whose outputs are downloaded is read from the `run.log` in its run folder, without a remote call. For another finished job, the first call fetches the stored log and saves a private local copy. Later calls read that copy unless `--refresh` is supplied, which always fetches into the private copy, or the job has finished since the copy was saved. A failed refresh preserves the existing copy. Once the download saves `run.log`, the copy is a second one, so the worker deletes it; a copy a later `--refresh` saves is deleted at the next call without it.
 
 The response contains `text`, `bytes`, `total_bytes`, `truncated`, `path`, `fetched`, `cached_at`, and `live`, together with `schema_version` and the job `id`. `path` is the full log that was read: the run's `run.log` or the private copy. `cached_at` is its modification time as a Unix timestamp.
 

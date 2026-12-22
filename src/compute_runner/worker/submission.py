@@ -31,14 +31,14 @@ class Submitter(Component):
         if job is None:
             return True
         try:
-            result = provider.submit(job)
+            provider.submit(job)
         except RemoteError as error:
             return self._rejected(job, attempt, error)
         except Exception as error:
             # No exception after an attempted mutation is safe to interpret as non-acceptance.
             self._uncertain(job, attempt, error)
             return False
-        self._accepted(job, attempt, result)
+        self._accepted(job, attempt)
         return True
 
     def _record(self, job: JobRecord, attempt: Attempt) -> JobRecord | None:
@@ -85,9 +85,8 @@ class Submitter(Component):
             next_action_at=time.time() + self.config.poll_seconds,
         )
 
-    def _accepted(self, job: JobRecord, attempt: Attempt, result: dict) -> None:
+    def _accepted(self, job: JobRecord, attempt: Attempt) -> None:
         attempt.state = "accepted"
-        attempt.version = result.get("version")
         job.attempts[-1] = attempt
         self.store.update(
             job.id,

@@ -30,7 +30,7 @@ def test_small_project_embeds_and_runs_with_verified_files(tmp_path):
             single_file=False,
             module="task",
             entrypoint=None,
-            source=dict(digest=digest, files=records),
+            source=dict(digest=digest, bytes=sum(len(data) for data in contents.values())),
         ),
         spec=Obj(command_args=lambda: [], params={}, env={}, requirements=None),
     )

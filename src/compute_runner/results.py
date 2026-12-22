@@ -14,6 +14,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
+from .bundle import bundle_manifest
 from .models import Config, JobRecord, JobSpec
 from .paths import experiment_folder, run_number
 from .runtime import file_digest, safe_relative
@@ -46,13 +47,17 @@ def outputs_dir(job: JobRecord) -> Path:
     return job.result_dir / "outputs" / ("outputs" if job.run is None else "")
 
 
-def source_copies(job):
+def source_copies(job, state_dir: Path):
     """Match output names of the project copy the runtime made; saved bundles already hold them.
 
     Files the workload creates under the project folder are still downloaded, except
-    __pycache__ bytecode. In-place edits of snapshot files are not collected.
+    __pycache__ bytecode. In-place edits of snapshot files are not collected. Without its saved
+    source bundle, which a cleanup with --include-snapshots removes, every file is downloaded.
     """
-    names = {f"project/{name}" for name in job.snapshot["source"]["files"]}
+    try:
+        names = {f"project/{name}" for name in bundle_manifest(state_dir, job.snapshot["source"]["digest"])}
+    except (OSError, KeyError, ValueError):
+        names = set()
     return lambda name: name in names or (name.startswith("project/") and "__pycache__" in name.split("/"))
 
 
@@ -95,9 +100,7 @@ class OutputSink:
         atomic_write(self.root / RUN_LOG, data, check_space=True, expected_bytes=len(data))
 
     def saved(self, name: str, target: Path, sha256: str) -> None:
-        self.receipts[name] = dict(
-            path=target.relative_to(self.root).as_posix(), bytes=target.stat().st_size, sha256=sha256
-        )
+        self.receipts[name] = dict(bytes=target.stat().st_size, sha256=sha256)
 
 
 class JobOutputs(OutputSink):
@@ -105,7 +108,10 @@ class JobOutputs(OutputSink):
 
     def __init__(self, store, job: JobRecord, *, strict=False):
         super().__init__(
-            job.result_dir, patterns=job.spec.output_patterns, skip=source_copies(job), strict=strict
+            job.result_dir,
+            patterns=job.spec.output_patterns,
+            skip=source_copies(job, store.root),
+            strict=strict,
         )
         self.store, self.job = store, job
         self.receipts = store.output_receipts(job.id)

@@ -2,19 +2,21 @@
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from compute_runner import Client, JobSpec
-from compute_runner.bundle import bundle_files
+from compute_runner.bundle import bundle_manifest, bundle_payload
 from compute_runner.client import resume_required
-from compute_runner.runtime import MANIFEST
+from compute_runner.results import outputs_dir
 from compute_runner.workloads import load_specs, workload_specs
 
 from conftest import due, staged_launcher
@@ -147,7 +149,8 @@ def test_results_inside_a_project_are_not_uploaded_with_it(setup, tmp_path):
     preview = client.preview(JobSpec(source=project, entrypoint="train.py", name="train"))
     assert preview["files"] == ["train.py"] and preview["experiment_dir"] == str(project / "results/train")
     job = client.submit(JobSpec(source=project, entrypoint="train.py", name="train"))
-    assert list(job.snapshot["source"]["files"]) == ["train.py"] and job.run == 2
+    saved = bundle_manifest(client.config.state_dir, job.snapshot["source"]["digest"])
+    assert list(saved) == ["train.py"] and job.run == 2
     with pytest.raises(ValueError, match="source folder itself"):
         client.submit(JobSpec(source=project, entrypoint="train.py", results_dir=project))
     # Named like the source folder, the experiment folder would be the source itself.
@@ -264,8 +267,7 @@ def test_inputs_can_name_another_jobs_outputs(setup):
 def saved_files(client, bundle) -> list[str]:
     """A saved input's files, from its bundle's manifest: job records keep inputs by digest and size."""
     assert "files" not in bundle
-    manifest = bundle_files(client.config.state_dir, bundle["digest"], [MANIFEST])[MANIFEST]
-    return sorted(json.loads(manifest)["files"])
+    return sorted(bundle_manifest(client.config.state_dir, bundle["digest"]))
 
 
 def checkpoints(backend, digest=None):
@@ -366,3 +368,36 @@ def test_jobs_from_before_run_folders_keep_their_layout(setup):
     listed = client.agent().outputs(job.id)
     assert listed["root"] == str(legacy / "outputs") and listed["files"][0]["path"] == "outputs/result.json"
     assert not (legacy / "job.json").exists()
+
+
+def test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry(setup):
+    client, backend, spec = setup
+    checkpoints(backend)
+    job = client.submit(spec)
+    client.worker().tick()
+    finish(client, backend, state="ERROR")
+    resumed = client.continue_run(job.id)
+    client.worker().tick()
+    finish(client, backend, state="ERROR")
+    digest = resumed.snapshot["inputs"]["resume"]["digest"]
+    payload = bundle_payload(client.config.state_dir, digest)
+    retention = client.worker().retention
+    assert retention.release_rebuildable(time.time()) == 0  # Written today: a rebuild may be in progress.
+    yesterday = time.time() - 2 * 86400
+    os.utime(payload, (yesterday, yesterday))
+    assert retention.release_rebuildable(time.time()) > 0
+    assert not payload.exists() and saved_files(client, resumed.snapshot["inputs"]["resume"]) == [
+        "checkpoint-step-000000000010.pt",
+        "latest.json",
+    ]
+    # Source bundles are never released: nothing could make them again.
+    assert bundle_payload(client.config.state_dir, resumed.snapshot["source"]["digest"]).is_file()
+    retried = client.retry(resumed.id)
+    assert payload.is_file() and retried.snapshot["inputs"] == resumed.snapshot["inputs"]
+    # Once the checkpoint it was made from changes, the bundle cannot be made again.
+    os.utime(payload, (yesterday, yesterday))
+    client.store.update(retried.id, state="cancelled", download_state="disabled", finished_at=time.time())
+    assert retention.release_rebuildable(time.time()) > 0
+    (outputs_dir(job) / "checkpoints/checkpoint-step-000000000010.pt").write_text("other weights")
+    with pytest.raises(ValueError, match="whose files changed since"):
+        client.retry(resumed.id)

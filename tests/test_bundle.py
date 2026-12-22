@@ -1,3 +1,4 @@
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -7,7 +8,16 @@ import nbformat
 import pytest
 
 from compute_runner import JobSpec
-from compute_runner.bundle import bundle_files, bundle_payload, describe, scan, snapshot, snapshot_bundle
+from compute_runner.bundle import (
+    BundleWriter,
+    bundle_files,
+    bundle_manifest,
+    bundle_payload,
+    describe,
+    scan,
+    snapshot,
+    snapshot_bundle,
+)
 from compute_runner.runtime import _find_bundle, unpack_bundle
 
 from conftest import staged_launcher
@@ -21,10 +31,9 @@ def test_snapshot_is_immutable_and_reused(setup):
     spec.source.write_text("raise RuntimeError('changed')")
     digest = first.snapshot["source"]["digest"]
     assert bundle_files(client.config.state_dir, digest, ["hello.py"]) == {"hello.py": b"print('hello')\n"}
-    # The archive is the only copy kept.
-    assert [path.name for path in bundle_payload(client.config.state_dir, digest).parent.iterdir()] == [
-        "payload.zip"
-    ]
+    # The archive is the only copy kept, beside the version of the screen that checked it.
+    folder = bundle_payload(client.config.state_dir, digest).parent
+    assert sorted(path.name for path in folder.iterdir()) == ["payload.zip", "screened"]
     assert client.submit(spec).snapshot["source"]["digest"] != first.snapshot["source"]["digest"]
 
 
@@ -220,3 +229,53 @@ def test_state_directory_cannot_be_bundled(setup):
     client, _, spec = setup
     with pytest.raises(ValueError, match="state directory"):
         client.submit(JobSpec(source=spec.source.parent, entrypoint=spec.source.name))
+
+
+def test_d13_an_unchanged_project_is_not_screened_or_zipped_again(tmp_path, monkeypatch):
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project/train.py").write_text("print('train')\n")
+    (tmp_path / "project/data.bin").write_bytes(bytes(range(256)) * 64)
+    copies = []
+    original = BundleWriter._copy
+    monkeypatch.setattr(
+        BundleWriter, "_copy", lambda self, *args: copies.append(args[2]) or original(self, *args)
+    )
+    first = snapshot_bundle(tmp_path / "project", ["train.py", "data.bin"], tmp_path / "bundles")
+    assert sorted(copies) == ["data.bin", "train.py"]
+    copies.clear()
+    again = snapshot_bundle(tmp_path / "project", ["train.py", "data.bin"], tmp_path / "bundles")
+    assert again == first and copies == []
+    # A bundle saved without the screen, such as a copy of a provider dataset, is screened once needed.
+    unscreened = snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles", screen=False)
+    assert not (tmp_path / "bundles" / unscreened["digest"] / "screened").exists()
+    copies.clear()
+    snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")
+    assert copies == ["train.py"]
+
+
+def test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt(tmp_path):
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project/train.py").write_text("print('train')\n")
+    digest = snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")["digest"]
+    payload = tmp_path / "bundles" / digest / "payload.zip"
+    payload.write_bytes(b"not an archive")
+    snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")
+    assert bundle_manifest(tmp_path, digest) == {
+        "train.py": {"sha256": hashlib.sha256(b"print('train')\n").hexdigest(), "size": 15}
+    }
+
+
+def test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused(tmp_path, monkeypatch):
+    (tmp_path / "project").mkdir()
+    script = tmp_path / "project/train.py"
+    script.write_text("print('train')\n")
+    original = BundleWriter._record
+
+    def edited_after_hashing(self, path):
+        record = original(self, path)
+        path.write_text("print('edited')\n")
+        return record
+
+    monkeypatch.setattr(BundleWriter, "_record", edited_after_hashing)
+    with pytest.raises(ValueError, match="File changed during snapshot"):
+        snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")

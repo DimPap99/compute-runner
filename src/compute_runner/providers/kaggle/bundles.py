@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 
 import requests
@@ -24,6 +25,11 @@ class BundleDatasets:
 
     def __init__(self, provider):
         self.provider = provider
+        # Datasets Kaggle reported ready, by lowercased ref: (pinned version, whether its acceptance
+        # receipt was saved). A ready dataset stays ready until deleted, so Kaggle is asked once per
+        # worker rather than once per job (D-13). A cleanup in another process deletes the receipt
+        # with the dataset, which sends the next job back to Kaggle.
+        self._pinned: dict[str, tuple[str, bool]] = {}
 
     @property
     def api(self):
@@ -48,6 +54,16 @@ class BundleDatasets:
     def ensure(self, digest: str) -> str | None:
         """The bundle's pinned dataset version; None while Kaggle processes a creation."""
         ref = self.ref(digest)
+        pinned, receipt = self._pinned.get(ref.lower(), (None, False))
+        if pinned is None or (receipt and not self._accepted_path(digest).exists()):
+            pinned = self._available(ref, digest)
+            if pinned is None:
+                self._pinned.pop(ref.lower(), None)
+                return None
+            self._pinned[ref.lower()] = (pinned, self._accepted_path(digest).exists())
+        return pinned
+
+    def _available(self, ref: str, digest: str) -> str | None:
         try:
             status = self.api.dataset_status(ref).lower()
         except Exception as error:
@@ -122,7 +138,10 @@ class BundleDatasets:
             response = self.api.dataset_create_new(
                 str(folder), public=False, quiet=True, convert_to_csv=False, dir_mode="skip"
             )
-            self._save_receipts(ref, digest, response)
+            if self._save_receipts(ref, digest, response):
+                # Accepted: the staged link is only a second name for the bundle's archive now. It stays
+                # until then, as Kaggle's client resumes an interrupted upload from the same path only.
+                shutil.rmtree(folder, ignore_errors=True)
             return self._created(ref, response)
         except Exception as error:
             # Deterministic dataset identity is reconciled on the next tick, never versioned here.
@@ -145,12 +164,15 @@ class BundleDatasets:
         atomic_json(folder / "dataset-metadata.json", metadata)
         return folder
 
-    def _save_receipts(self, ref: str, digest: str, response) -> None:
+    def _save_receipts(self, ref: str, digest: str, response) -> bool:
+        """Record Kaggle's answer to a creation; True when Kaggle accepted it, which is never repeated."""
         receipt = {"ref": ref, "created_at": time.time()}
         receipt |= {key: getattr(response, key, None) for key in ("status", "error", "url")}
         atomic_json(self._folder(digest) / "create-receipt.json", receipt)
-        if str(receipt["status"]).lower() == "ok" and not receipt["error"]:
+        accepted = str(receipt["status"]).lower() == "ok" and not receipt["error"]
+        if accepted:
             atomic_json(self._accepted_path(digest), receipt)
+        return accepted
 
     def _created(self, ref: str, response) -> str | None:
         """None once Kaggle accepted the creation; it processes the dataset next."""
@@ -245,7 +267,8 @@ class BundleDatasets:
         self._forget(ref)
 
     def _forget(self, ref: str) -> None:
-        """Drop the creation receipts of a deleted dataset; they would make ensure() wait for it forever."""
+        """Forget a deleted dataset: its readiness, and the receipts that would make ensure() wait forever."""
+        self._pinned.pop(ref.lower(), None)
         prefix = ref.partition("/")[2].removeprefix(PREFIX)
         for folder in (self.provider.state_dir / "uploads").glob(prefix + "*"):
             for path in (self._accepted_path(folder.name), folder / "create-receipt.json"):

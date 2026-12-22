@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import time
 
-from ..cleanup import Cleanup
+from ..bundle import bundle_payload, release_bundle
+from ..cleanup import Cleanup, JobIndex
 from .context import Component
 
 logger = logging.getLogger(__name__)
@@ -13,20 +14,45 @@ DAY = 86400
 
 
 class Retention(Component):
-    """What `cleanup --older-than DAYS --delete` would delete locally, once a day.
+    """Once a day: release archives that run folders can rebuild, and, with retention_days set,
+    delete what `cleanup --older-than DAYS --delete` would delete locally.
 
     Remote items stay the user's to delete, so a job's record goes only once a check of every
     account finds none left (see cleanup). Snapshots go once no remaining job uses them.
     """
 
     def run_due(self) -> None:
-        days = self.config.retention_days
         now = time.time()
-        if days is None or now - float(self.store.meta("retention_at", 0)) < DAY:
+        if now - float(self.store.meta("retention_at", 0)) < DAY:
             return
         # Saved first: a pass that fails is tried again tomorrow, not every cycle.
         self.store.set_meta("retention_at", now)
         self.heartbeat(stage="retention")
+        self.release_rebuildable(now)
+        if self.config.retention_days is not None:
+            self._delete_old(self.config.retention_days)
+
+    def release_rebuildable(self, now: float) -> int:
+        """Release the archives of bundles made from job outputs that no job may need soon; bytes freed.
+
+        Such an archive is a second copy of files in a run folder, such as a checkpoint for a
+        continuation, and a retry or continuation rebuilds it from there (see Client). It goes
+        once every job using it is collected and only as such an input, and a day after it was
+        last written, so a rebuild in progress keeps it.
+        """
+        index = JobIndex(self.store.list())
+        freed = 0
+        for digest in {digest for job in index.by_id.values() for digest in job.derived_digests}:
+            payload = bundle_payload(self.config.state_dir, digest)
+            if not payload.is_file() or now - payload.stat().st_mtime < DAY:
+                continue
+            if all(job.collected and digest in job.derived_digests for job in index.users(digest)):
+                freed += release_bundle(self.config.state_dir, digest)
+        if freed:
+            logger.info("Released %d bytes of archives that run folders can rebuild", freed)
+        return freed
+
+    def _delete_old(self, days: int) -> None:
         planner = Cleanup(self.context, older_than_days=days)
         result = planner.delete([item for item in planner.items() if item.location == "local"])
         if result["deleted"] or result["failed"]:

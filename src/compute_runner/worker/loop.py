@@ -1,6 +1,7 @@
 """The worker loop: each cycle polls runs, dispatches pending jobs and schedules downloads.
 
-With retention on, it also deletes old leftovers once a day.
+Once a day it also releases archives that run folders can rebuild and, with retention on, deletes
+old leftovers.
 """
 
 from __future__ import annotations
@@ -57,7 +58,10 @@ class Worker:
         return self.discoverer.found
 
     def tick(self):
-        """One complete, locked cycle; also useful for cron and deterministic tests."""
+        """One complete, locked cycle; also useful for cron and deterministic tests.
+
+        Like a cycle of run(), it ends with one heartbeat; here it says the worker stopped.
+        """
         with self.store.worker_lock():
             try:
                 self._tick()
@@ -82,6 +86,8 @@ class Worker:
         except Exception:
             logger.exception("Worker cycle failed; saved work will be retried")
             self.store.heartbeat(state="running", error="Worker cycle failed; see service logs")
+        else:
+            self.store.heartbeat(state="running", stage="idle")
 
     @contextlib.contextmanager
     def _stop_on_signals(self):
@@ -97,11 +103,17 @@ class Worker:
                 signal.signal(sig, handler)
 
     def _tick(self):
-        self.store.heartbeat(state="running", stage="monitoring")
+        """One cycle's work, without the heartbeat that ends it, which the caller writes.
+
+        An idle cycle thus writes that heartbeat only; a busy one also writes each stage it starts,
+        so health shows what it is doing.
+        """
         now = time.time()
-        for job in self.store.list(ACTIVE):
-            if job.outstanding and job.next_action_at <= now:
-                self.poller.poll(job)
+        due = [job for job in self.store.list(ACTIVE) if job.outstanding and job.next_action_at <= now]
+        if due:
+            self.store.heartbeat(state="running", stage="monitoring")
+        for job in due:
+            self.poller.poll(job)
         pending = self.store.list(PENDING)
         if pending and not self.stop_event.is_set():
             self.dispatcher.dispatch(pending)
@@ -109,4 +121,3 @@ class Worker:
         publish(self.store)
         self.discoverer.save()
         self.retention.run_due()
-        self.store.heartbeat(state="running", stage="idle")

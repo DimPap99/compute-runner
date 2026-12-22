@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 SECRET_FILE_NAMES = {
@@ -38,6 +39,11 @@ _REDACT_FIELD = re.compile(
     r"PRIVATE[_-]?KEY|CREDENTIALS?)[A-Z0-9_-]{0,64}['\"]?\s*[:=]\s*['\"]?)[^'\"\s,;}\]]+",
     re.I,
 )
+# Each kind's pattern starts with a plain character or character class and checks what precedes that
+# character only after it, as in g(?<![A-Za-z0-9]g)h for a "gh" that no letter or digit precedes. The
+# combined screen below then skips a kind at once wherever its first character is absent, which makes
+# one pass about four times faster than one pass per kind (D-13). Flags stay scoped, as in (?i:...),
+# and no pattern holds a numbered group, so that they join into one pattern.
 _SECRET_PATTERNS = (
     (
         "private key",
@@ -47,31 +53,43 @@ _SECRET_PATTERNS = (
         ),
     ),
     ("account export", re.compile(rb'"format"\s*:\s*"' + ACCOUNT_EXPORT_FORMAT.encode() + rb'"')),
-    ("Kaggle token", re.compile(rb"(?i)(?<![A-Za-z0-9])KGAT_[A-Za-z0-9._~+/=-]{12,}")),
-    ("Kaggle API key", re.compile(rb"(?i)KAGGLE_KEY\s*[:=]\s*['\"]?[0-9a-f]{32}")),
-    ("AWS access key", re.compile(rb"(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])")),
-    ("GitHub token", re.compile(rb"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}")),
-    ("GitLab token", re.compile(rb"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}")),
-    ("OpenAI key", re.compile(rb"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
-    ("Google API key", re.compile(rb"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{30,}")),
-    ("Slack token", re.compile(rb"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{20,}")),
-    ("Stripe live key", re.compile(rb"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,}")),
+    ("Kaggle token", re.compile(rb"[Kk](?<![A-Za-z0-9][Kk])(?i:GAT_[A-Za-z0-9._~+/=-]{12,})")),
+    ("Kaggle API key", re.compile(rb"[Kk](?i:AGGLE_KEY\s*[:=]\s*['\"]?[0-9a-f]{32})")),
+    ("AWS access key", re.compile(rb"A(?<![A-Z0-9]A)(?:KIA|SIA)[A-Z0-9]{16}(?![A-Z0-9])")),
+    ("GitHub token", re.compile(rb"g(?<![A-Za-z0-9]g)h[pousr]_[A-Za-z0-9]{20,}")),
+    ("GitLab token", re.compile(rb"g(?<![A-Za-z0-9]g)lpat-[A-Za-z0-9_-]{20,}")),
+    ("OpenAI key", re.compile(rb"s(?<![A-Za-z0-9]s)k-(?:proj-)?[A-Za-z0-9_-]{20,}")),
+    ("Google API key", re.compile(rb"A(?<![A-Za-z0-9]A)Iza[A-Za-z0-9_-]{30,}")),
+    ("Slack token", re.compile(rb"x(?<![A-Za-z0-9]x)ox[baprs]-[A-Za-z0-9-]{20,}")),
+    ("Stripe live key", re.compile(rb"[rs](?<![A-Za-z0-9][rs])k_live_[A-Za-z0-9]{16,}")),
     (
         "JSON web token",
         re.compile(
-            rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            rb"e(?<![A-Za-z0-9_-]e)yJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
             rb"\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"
         ),
     ),
     (
+        # api_key, access_token, auth_token, client_secret, private_key, password, passwd and
+        # secret_key, by first letter, given a value.
         "assigned credential",
         re.compile(
-            rb"(?ix)(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
-            rb"private[_-]?key|password|passwd|secret[_-]?key)\s*[:=]\s*['\"]?"
-            rb"[A-Za-z0-9_./+~=-]{16,}"
+            rb"[AaCcPpSs](?i:(?<=a)(?:pi[_-]?key|ccess[_-]?token|uth[_-]?token)|(?<=c)lient[_-]?secret|"
+            rb"(?<=p)(?:rivate[_-]?key|assword|asswd)|(?<=s)ecret[_-]?key)"
+            rb"\s*[:=]\s*['\"]?[A-Za-z0-9_./+~=-]{16,}"
         ),
     ),
 )
+# One pass for all kinds. Each alternative ends in an empty group that names its kind: a group
+# around the alternative would hide its first character from the skip.
+_SECRET_SCREEN = re.compile(
+    b"|".join(
+        b"%s(?P<kind%d>)" % (pattern.pattern, index) for index, (_, pattern) in enumerate(_SECRET_PATTERNS)
+    )
+)
+_SCREEN_KINDS = {f"kind{index}": kind for index, (kind, _) in enumerate(_SECRET_PATTERNS)}
+# Saved beside every screened bundle (see bundle.BundleWriter): changed patterns screen it again.
+SCREEN_VERSION = hashlib.sha256(_SECRET_SCREEN.pattern).hexdigest()[:16]
 
 
 def secret_filename(name: str) -> bool:
@@ -87,12 +105,13 @@ def secret_filename(name: str) -> bool:
 
 
 def detected_secret(data: bytes | str) -> str | None:
-    """Identify high-confidence credential material without returning the value."""
+    """Identify high-confidence credential material without returning the value.
+
+    Data holding several kinds reports the kind found first in it.
+    """
     raw = data.encode() if isinstance(data, str) else data
-    for kind, pattern in _SECRET_PATTERNS:
-        if pattern.search(raw):
-            return kind
-    return None
+    found = _SECRET_SCREEN.search(raw)
+    return _SCREEN_KINDS[found.lastgroup] if found else None
 
 
 def validate_nonsecret_env(env: dict[str, str], *, label="env variable") -> None:

@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 from .models import Account
-from .store import atomic_json, config_path
+from .store import atomic_json, config_path, file_lock
 
 FIELDS = {"kaggle": {"username", "key", "token"}, "ssh": {"key", "password", "passphrase"}}
 
@@ -58,16 +58,18 @@ def imported_key_path(account_id: str) -> Path:
 def save_secrets(account_id: str, secrets: dict | None) -> Path:
     """Replace one account's secrets; None forgets them. The file is readable by this user only.
 
-    A key that account import saved for the account is deleted once its secrets no longer name it.
+    The file is read, changed and written under its lock, so concurrent commands keep each other's
+    accounts. A key that account import saved for the account is deleted once its secrets no longer
+    name it.
     """
-    saved = _load()
-    data = {key: value for key, value in saved.items() if key.casefold() != account_id.casefold()}
-    if secrets:
-        data[account_id] = secrets
     path = credentials_path()
-    if data != saved:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic_json(path, data)
+    with file_lock(path):
+        saved = _load()
+        data = {key: value for key, value in saved.items() if key.casefold() != account_id.casefold()}
+        if secrets:
+            data[account_id] = secrets
+        if data != saved:
+            atomic_json(path, data)
     imported = imported_key_path(account_id)
     if (secrets or {}).get("key") != str(imported):
         imported.unlink(missing_ok=True)
