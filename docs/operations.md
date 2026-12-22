@@ -2,7 +2,7 @@
 
 ## Commands and settings
 
-`compute-runner account add` connects an account and its local scheduling limits; see [Accounts and failover](accounts.md). `compute-runner init` saves worker-wide settings: the failover policy, polling interval, results folder, dataset copies, [retention](#retention) and [strict mode](#strict-mode). Rerunning either command changes only the options you pass. The configuration file holds only settings that were set, so a setting never set follows the current default, also after an upgrade; restoring a default (such as `init --retention-days 0`) removes the setting. `compute-runner doctor` checks the local configuration, where each account's login comes from and, for each account, remote quota information and active runs. Use `compute-runner doctor --offline` for local checks only.
+`compute-runner account add` connects an account and its local scheduling limits; see [Accounts and failover](accounts.md). `compute-runner init` saves worker-wide settings: the failover policy, [placement](#placement), polling interval, results folder, dataset copies, [retention](#retention) and [strict mode](#strict-mode). Rerunning either command changes only the options you pass. The configuration file holds only settings that were set, so a setting never set follows the current default, also after an upgrade; restoring a default (such as `init --retention-days 0`) removes the setting. `compute-runner doctor` checks the local configuration, where each account's login comes from and, for each account, remote quota information and active runs. Use `compute-runner doctor --offline` for local checks only.
 
 The worker runs as a `systemd --user` service, or in a terminal without systemd; local process locking uses `fcntl`. The service must be able to authenticate without an interactive shell, so keep credentials in the [credentials file](accounts.md#credentials) or Kaggle's standard locations. Credentials supplied only through temporary shell variables are not copied into the generated service unit.
 
@@ -80,6 +80,7 @@ Use `compute-runner worker run` to run in the foreground, or `compute-runner wor
 | Managed CPU concurrency per account | 5 |
 | Managed GPU concurrency per account | 1 on Kaggle, 0 on SSH machines |
 | Failover policy | `ask` |
+| Placement of jobs not pinned to an account | `preference` |
 | Status polling interval | 30 seconds |
 | Account discovery interval | 300 seconds |
 | Workload visibility | Private |
@@ -90,7 +91,7 @@ Use `compute-runner worker run` to run in the foreground, or `compute-runner wor
 | Automatic continuation of lost runs | Off |
 | Per-job memory and CPU limits | None |
 
-Set an account's resource limits through `compute-runner account add`, and failover, polling, strict mode, the results folder, dataset copies, retention and automatic continuation through `compute-runner init`, then restart the worker. Omitted options keep their saved values:
+Set an account's resource limits through `compute-runner account add`, and failover, placement, polling, strict mode, the results folder, dataset copies, retention and automatic continuation through `compute-runner init`, then restart the worker. Omitted options keep their saved values:
 
 ```bash
 compute-runner account add kaggle YOUR_KAGGLE_USERNAME --cpu-limit 5 --gpu-limit 1
@@ -106,6 +107,23 @@ A job can cap its memory and CPU cores with `--memory-limit 8GiB` and `--core-li
 A resource limit of zero pauses launches for that account's pool. CPU and GPU queues are independent, and each account has its own. The worker writes each account's last discovery to `accounts.json` in the state directory. Each discovery also reads the account's GPU quota, and the worker accounts for discovered external runs and quota before admission. On Kaggle, discovery checks only notebooks run within the last 24 hours, which keeps it within Kaggle's rate limits, and reads each active run's own settings once, because Kaggle's notebook listing reports every notebook as CPU. On an SSH machine, it lists the runner's own runs in the work directory. Discovery can be stale, so Kaggle's capacity and quota responses remain authoritative. Local limits do not guarantee available resources or an unlimited CPU allowance.
 
 Dataset preparation, uploads and dataset copies run in the dispatcher and can extend a polling cycle. A copy needs local disk space for about twice the dataset: the download and its snapshot. Output downloads run separately.
+
+### Placement
+
+```bash
+compute-runner init --placement estimate      # --placement preference restores the default
+compute-runner service restart
+```
+
+By default (`preference`), a job runs on its account, and the [failover policy](accounts.md) decides whether it may move when that account cannot start it. With `estimate`, the worker places each queued job that is not pinned to an account where earlier runs say it should finish soonest (design log D-5 and D-6).
+
+- **Which jobs.** A job is pinned when its request names an account: `--account` on `submit`, `retry` or `continue`, or `move`. A retry or continuation without `--account` keeps its parent's pin. Pinned jobs, jobs that have started preparing (uploading), jobs backing off after a rejected launch, and jobs that no earlier run can estimate take the `preference` path, failover included.
+- **How.** At every cycle (`poll_seconds`), the worker estimates each such job on every account it may use: the upload of what the account lacks, the setup before the workload starts, and the run, from earlier runs of similar jobs (`compute-runner agent estimate` shows the figures). It works out when each slot should free: this queue's runs when their estimates say, and runs started elsewhere, or without an estimate, at an unknown time; jobs preparing there take the next slots. It then maps the jobs with Min-min (Maheswaran et al. 1999): the job that can finish earliest takes the slot where it finishes earliest, then the next job, and so on. A job's priority grows with the cycles it has waited, so long jobs are not passed over forever.
+- **Where a job may go.** An account whose provider accepts the job, whose runs the worker could check, and that has not rejected or lost one of its runs; that can read its datasets, or may receive copies (`init --transfer`, or `move --transfer` for the job); with GPU time left for the estimate's upper bound, for a GPU job; and whose machine, as earlier runs measured it, has memory for the estimated peak.
+- **Starting or waiting.** A job whose slot is free now moves there, with the reason `Moved from ACCOUNT: expected to finish at TIME on ACCOUNT, estimated from N earlier runs`, and starts. A job that would finish sooner on a slot that is still busy waits on its account, with the reason `Waiting for a CPU slot on ACCOUNT, where it should finish soonest; expected free at TIME` (to the minute, or `no estimate says when one frees`), and is placed again at the next cycle.
+- **Permission.** Choosing `estimate` lets the worker move these jobs whatever the failover policy says; pinned jobs still follow it.
+
+Estimates err widely: even good history-based predictions are off by 41–65% of the mean run time (Smith et al. 1998), so expected times are rough. The worker reads the setting when it starts; restart it after a change.
 
 ### Strict mode
 
@@ -179,7 +197,7 @@ Default locations:
 | `~/.config/compute-runner/credentials.json` | Every account's keys, tokens and passwords; see [Credentials](accounts.md#credentials) |
 | `~/.config/compute-runner/known_hosts` | SSH host keys accepted with `--trust-new-host` or `account import` |
 | `~/.config/compute-runner/keys/` | SSH private keys saved by `account import`; see [Moving accounts to another computer](accounts.md#moving-accounts-to-another-computer) |
-| `~/.local/share/compute-runner/queue.sqlite3` | Jobs, batches, request receipts, each job's latest event, run numbers, downloaded-file receipts, dataset copies, and each downloaded run's measured usage with its machine's profile |
+| `~/.local/share/compute-runner/queue.sqlite3` | Jobs, batches, request receipts, each job's latest event, run numbers, downloaded-file receipts, dataset copies, each downloaded run's measured usage with its machine's profile, and each account's timed bundle uploads |
 | `~/.local/share/compute-runner/bundles/DIGEST/payload.zip` | Immutable source, input, and dataset-copy snapshots, each one archive |
 | `~/.local/share/compute-runner/uploads/DIGEST/` | Kaggle bundle datasets: the files uploaded (`dataset/`) and each account's creation receipts |
 | `~/.local/share/compute-runner/logs/JOB_ID.log` | Logs fetched from providers, and live snapshots reused for the polling interval; once a job's download saves its `run.log`, that is read instead and the copy is deleted |
@@ -205,6 +223,6 @@ Version 0.2 upgrades schema version 1 to version 2 by adding batch and request r
 
 Version 0.6 keeps schema version 4 and compacts the queue once, when it is first opened: job records keep each input's digest and size rather than its file list, which the snapshot holds, and only each job's latest event is kept. On a large queue that first open takes a few seconds. Older versions can still open the result.
 
-The current version upgrades any earlier schema to version 6. Schema 5 drops source file lists from job records and the path from download receipts. Schema 6 adds the `usage` and `machines` tables, and attempts that may be `lost`, which earlier versions cannot read. Older application versions cannot open the upgraded database.
+The current version upgrades any earlier schema to version 7. Schema 5 drops source file lists from job records and the path from download receipts. Schema 6 adds the `usage` and `machines` tables, and attempts that may be `lost`, which earlier versions cannot read. Schema 7 adds the `uploads` table (how long each bundle upload to an account took) and each run's start delay (from the provider accepting it to running it), which estimates use. Older application versions cannot open the upgraded database.
 
 Back up the database before upgrading. To restore an older application version, stop the worker and restore a compatible backup. Preserve any jobs and artifacts created after that backup separately.

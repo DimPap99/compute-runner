@@ -54,7 +54,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - The config file saves only the settings the user set.
   - The full sample series goes to the run folder as `usage.json`, downsampled to at most 720 points, not into the database.
 - Consequences: a migration from schema 4 moves file lists into `bundles`; older versions refuse schema 5, as they refuse any newer schema (`store.py:158`).
-- Check: a schema-4 queue opens as schema 5 with its jobs intact, without file lists or receipt paths, and with the worker's index in use; records with retired or unknown fields load while code changes stay strict; config saves only what was set; usage rows survive the cleanup of their job records (phase 2). Tests: `test_d4_opening_a_schema_4_queue_takes_file_lists_and_receipt_paths_out`, `test_d4_records_with_retired_or_unknown_fields_still_load`, `test_d4_config_saves_only_settings_the_user_set`, `test_d4_usage_rows_survive_job_record_cleanup`, `test_d4_a_schema_5_queue_opens_as_6_and_a_newer_one_is_refused`.
+- Check: a schema-4 queue opens as schema 5 with its jobs intact, without file lists or receipt paths, and with the worker's index in use; records with retired or unknown fields load while code changes stay strict; config saves only what was set; usage rows survive the cleanup of their job records (phase 2). Tests: `test_d4_opening_a_schema_4_queue_takes_file_lists_and_receipt_paths_out`, `test_d4_records_with_retired_or_unknown_fields_still_load`, `test_d4_config_saves_only_settings_the_user_set`, `test_d4_usage_rows_survive_job_record_cleanup`, `test_d4_a_schema_5_queue_gains_the_usage_tables_and_a_newer_one_is_refused`.
 
 ## D-5: Estimating a job's run time and peak memory from similar earlier runs (2026-12-22)
 - Question: how to turn the usage history into an expected run time and peak memory for a job on each account.
@@ -65,6 +65,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - Smith98, PDF p. 6: the mean predicts better than linear regression, "between 2 and 33 percent".
   - Smith98, PDF p. 11: user and application name are the most useful characteristics.
   - Smith98, PDF p. 13: a minimum sample of 2, because a small sample in a category with many characteristics was more accurate than a large one in a category with few. The interval for the mean comes from Chebyshev's theorem over the sample standard deviation.
+  - Smith98, PDF p. 13 (appendix) and PDF p. 3 (§2.2), opened again while building phase 3: the interval is "centered on the run-time prediction within which the actual run time is expected to appear some specified percentage of the time"; for the mean predictor it is the mean ± k sample standard deviations, with "1 − 1/k² = X/100". So it bounds a single new run, not the mean: no division by √n, and k = √10 for 90%. Chebyshev's bound holds for any distribution of the population; with the sample's standard deviation and few runs it is approximate (own knowledge).
   - Smith98, PDF p. 4: a small maximum history uses only recent events. The paper never reports which history length works (Smith98 note, Limits).
   - Smith98, PDF p. 1: even its best predictions err by 41–65% of mean run time.
   - The paper is silent on memory and on carrying a prediction from one machine to another (its traces are one machine each).
@@ -76,7 +77,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A running job's remaining time is its estimate minus its elapsed time; once it outlives the estimate, the estimate is raised.
   - No category with 2 runs means no estimate, and placement then falls back as D-6 says. D is rejected for now: the history per user is small, and a model would hide why it estimated what it did.
 - Consequences: every estimate carries its category, sample count and interval, and responses show them (D-12). Error rates like Smith98's mean placement must tolerate large errors (D-6).
-- Check: `test_d5_estimate_prefers_the_narrowest_category`, `test_d5_no_history_gives_no_estimate`, `test_d5_speed_ratio_moves_an_estimate_between_accounts`, `test_d5_peak_memory_is_the_recent_maximum`.
+- Check: `test_d5_the_interval_is_k_sample_deviations_around_the_mean`, `test_d5_estimate_prefers_the_narrowest_category`, `test_d5_no_history_gives_no_estimate`, `test_d5_speed_ratio_moves_an_estimate_between_accounts`, `test_d5_accounts_that_never_ran_a_common_workload_are_each_taken_as_average_speed`, `test_d5_peak_memory_is_the_recent_maximum`, `test_d5_setup_is_the_recent_mean_of_setup_phases_and_start_delays`, `test_d5_upload_counts_only_the_bundles_an_account_lacks`, `test_d5_a_previews_bundles_all_count_as_uploads_though_they_have_no_digest`, `test_d5_the_preparer_records_how_long_each_bundle_took_to_upload`, `test_d5_a_job_not_yet_running_has_its_setup_and_run_ahead`, `test_d5_a_running_jobs_remaining_time_is_raised_once_it_outlives_its_estimate`, `test_d5_a_schema_6_queue_opens_as_7_with_upload_times_and_start_delays` (all in `tests/test_estimates.py`).
 
 ## D-6: Placement: batch-mode Min-min with aging at every dispatch cycle, for jobs not pinned to an account (2026-12-22)
 - Question: how the worker chooses where pending jobs run, to minimise waiting.
@@ -105,7 +106,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 - Why not D: the paper's lead for Sufferage is small and was measured with estimate errors far below the 41–65% that history gives. Min-min maps shortest completions first, which also serves results that are read as they arrive, a quantity the paper never measured (own reasoning). The strategy is one function, so Sufferage can be added behind it after a replay on the owner's history shows it helps. That replay is an experiment and will come with its parameters first.
 - Why not B: jobs arrive in bursts (batches of a sweep), where the paper finds batch mode better.
 - Consequences: the paper assumes remapping is free. Here a job that has started preparing (uploading) is no longer remapped, as today.
-- Check: `test_d6_min_min_gives_short_jobs_their_fastest_slot_first`, `test_d6_a_job_waits_for_a_busy_slot_only_when_it_would_finish_sooner_there`, `test_d6_aging_starts_a_job_remapped_many_times`, `test_d6_pinned_jobs_are_never_placed`, `test_d6_jobs_without_estimates_take_the_earliest_free_slot`.
+- Check: `test_d6_min_min_gives_short_jobs_their_fastest_slot_first`, `test_d6_aging_lets_a_long_waiting_job_go_before_a_shorter_one`, `test_d6_aging_weighs_the_time_until_completion_not_the_clock`, `test_d6_a_job_waits_for_a_busy_slot_only_when_it_would_finish_sooner_there`, `test_d6_aging_starts_a_job_remapped_many_times`, `test_d6_pinned_jobs_are_never_placed`, `test_d6_naming_an_account_pins_a_job_and_its_reruns`, `test_d6_jobs_without_estimates_take_the_earliest_free_slot`, `test_d6_placement_keeps_a_job_off_an_account_short_of_memory_or_gpu_time`, `test_d6_machine_memory_is_the_most_any_run_on_the_account_could_use`, `test_d6_estimate_placement_moves_a_job_to_the_account_its_history_says_is_faster` (in `tests/test_placement.py`, the machine-memory one in `tests/test_estimates.py`).
 
 ## D-7: Estimates visible to people and agents (2026-12-22)
 - Question: how estimates and placement reasons surface.
@@ -113,7 +114,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 - Sources: Berryman, PDF p. 391: outputs should let the model anticipate what it gets, without "just-in-case-it's-helpful" content.
 - Chosen (recommended): C. Job summaries gain a compact `estimate` (expected finish, or expected start for waiting jobs, with sample count). `agent estimate WORKLOAD|JOB_ID` returns per eligible account: run, setup, upload, expected start and finish, interval, category and sample count. `submit --dry-run` includes the same.
 - Consequences: D-12 exposes `estimate` as a read-only tool.
-- Check: `test_d7_estimate_lists_every_eligible_account_with_its_category`.
+- Check: `test_d7_estimate_lists_every_eligible_account_with_its_category`, `test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates`, `test_d7_summaries_show_the_expected_run_and_a_launched_jobs_finish`.
 
 ## D-8: Admission on shared machines: look at the machine, not only at our own runs (2026-12-22)
 - Question: how to avoid handing out a GPU or memory that another user is using (G2).
@@ -285,3 +286,29 @@ Facts checked on the build machine (Ubuntu, systemd 259, cgroup v2, the owner's 
   - A job that was itself continued is continued only from a checkpoint whose SHA-256 differs from the one it got.
   - Known gap: if the worker stops between saving such a job's outputs and continuing it, the job is not continued automatically; `continue` still works by hand.
 - **D-4, usage reaches the queue with the outputs.** The sink always fetches `kgr/usage.json`, whatever `output_patterns` say. A job with `auto_download: false` gets its usage row when its outputs are downloaded.
+
+## Changes made while building phase 3 (2026-12-22)
+- **Workflow.** From phase 3 on, the build happens on the branch `phase-3-estimates` in the worktree `/home/dimpap/compute-runner-dev`, merged into main when finished (owner's decision). The installed copy no longer runs half-built code. The branch's first commit (`acb9a30`) is phase 2.
+- **D-5, the interval.** Smith98 was opened again (see D-5's sources): the interval bounds one new run, mean ± √10·s, with no division by √n. `estimates.K` and the first D-5 test follow it.
+- **D-5, which runs count.** Only succeeded runs with a final usage record count. Failed, cut-off and unmeasured runs predict nothing about a successful run's length. Pools (CPU, GPU) are estimated apart. Each category's rows must share the job's pool, which D-5 did not name.
+- **D-5, speed factors.** They are least squares over the log ratios of each pair of accounts that ran the same workload (name, params, source), solved by Gauss–Seidel. Each group of accounts linked that way is normalised on its own. An account outside every group, or a group never compared with another, counts as average speed (f = 1). All own reasoning: Smith98's traces are one machine each.
+- **D-5, setup and upload.**
+  - Setup for an account is the mean of its recent runs' setup phases plus the provider's start delay, the time from acceptance to running on the worker's clock.
+  - Upload is the bytes the account lacks divided by its measured rate. Every bundle upload, dataset copies included, is timed. A call under 1 s only found the bundle there and times nothing.
+  - Kaggle's processing time after an upload is not included.
+  - The queue becomes schema 7: the `uploads` table and `usage.start_delay`.
+- **D-5, remaining time.** It is the estimate minus the time taken so far, counting setup until the run is reported running; past the mean, the interval's top; past that, as long again as it took. The last rule is own knowledge: run times are heavy-tailed, and the Tsafrir paper behind "raise an outlived estimate" could not be obtained. A job overdue in the provider's queue follows the same rule, so its slot is never taken as free.
+- **D-6, aging.**
+  - Maheswaran99 divides the wall-clock completion time c_ij = b_i + e_ij by ζ (printed pp. 110–111, 119) and does not say where its clock starts.
+  - Divided on Unix time, one event of age would outweigh any difference in run time. So the time from the mapping event to the completion is divided instead (own reasoning).
+  - A job's age is its waiting time divided by `poll_seconds`, the number of dispatch cycles it waited, so jobs are not written every cycle. The paper counts remappings from the first mapping (printed p. 119). Here the count starts at the job's creation and includes cycles the worker was stopped.
+- **D-6, admission.**
+  - A placed job starts only when its slot is free in the model and the account also admits it now, counting jobs preparing there. Otherwise it waits with a reason naming the account and the expected free time, to the minute.
+  - Under `placement: estimate`, unpinned jobs with an estimate move whatever `failover` says; pinned jobs keep the failover policies. Failover and placement share one rule (`Placement.reach`) for which accounts a job can reach.
+  - The memory check compares the estimate's peak with the most memory any run on the account could use (the largest `memory_bytes` among its machine profiles), because a profile is a run's view, which a job's limit can shrink.
+- **D-6, pinned.** A job is pinned when its request names an account: submit, retry, continue, move. A retry or continuation without one inherits the parent's flag. `move` pins and places in one write.
+- **D-7.**
+  - Summaries carry `estimate` with `run` and `runs`, plus `finish` for a launched job, on the job's current account.
+  - `agent estimate` takes a workload (as `agent submit` does) or job IDs; `submit --dry-run` includes the same list.
+  - A dry run's bundles have sizes but no digests yet, so all of them count as uploads, and the category that needs the source digest cannot match.
+- **Not measured.** The cost of a dispatch cycle under `estimate`: Min-min is O(n²·m) for n waiting jobs and m slots. No benchmark or replay ran in this phase. The replay that would compare Min-min with Sufferage, or `estimate` with `preference`, on the owner's history is an experiment that comes with its parameters first.

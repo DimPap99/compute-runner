@@ -219,6 +219,9 @@ class Config(Model):
     accounts: list[Account] = Field(default_factory=list)
     # When a job cannot start on its account: never move it, suggest another account, or move it.
     failover: Literal["off", "ask", "auto"] = "ask"
+    # Where jobs not pinned to an account start: the preferred account that can start them
+    # (preference), or wherever earlier runs say they finish soonest (estimate; D-6).
+    placement: Literal["preference", "estimate"] = "preference"
     poll_seconds: float = Field(default=30, ge=1)
     discovery_seconds: float = Field(default=300, ge=1)
     retry_seconds: float = Field(default=60, ge=1)
@@ -383,6 +386,9 @@ class JobRecord(Model):
     parent_id: str | None = None
     # May copy datasets its account cannot read from an account that can.
     transfer: bool = False
+    # Its account was named by whoever asked for it (submit, retry or continue with an account, or
+    # move), so placement never moves it (D-6); failover still may, as its policy says.
+    pinned: bool = False
     # Datasets copied for this job: {alias: {"source": ..., "digest": ..., "bytes": ...}}.
     transfers: dict[str, dict] = Field(default_factory=dict)
 

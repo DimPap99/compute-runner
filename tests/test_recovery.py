@@ -223,17 +223,18 @@ def test_d4_usage_rows_survive_job_record_cleanup(setup):
         assert db.execute("SELECT COUNT(*) FROM machines").fetchone() == (1,)
 
 
-def test_d4_a_schema_5_queue_opens_as_6_and_a_newer_one_is_refused(setup):
+def test_d4_a_schema_5_queue_gains_the_usage_tables_and_a_newer_one_is_refused(setup):
     client, _, spec = setup
     job = client.submit(spec)
     with sqlite3.connect(client.store.db) as db:
         db.executescript(
-            "DROP TABLE usage; DROP TABLE machines; UPDATE meta SET value='5' WHERE key='schema_version';"
+            "DROP TABLE usage; DROP TABLE machines; DROP TABLE uploads; "
+            "UPDATE meta SET value='5' WHERE key='schema_version';"
         )
     store = Store(client.config.state_dir)
     assert store.get(job.id).id == job.id and store.usage(job.id) == []
-    assert store.meta("schema_version") == "6"
+    assert store.meta("schema_version") == "7"
     with sqlite3.connect(store.db) as db:
-        db.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
-    with pytest.raises(RuntimeError, match="Unsupported state schema 7"):
+        db.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+    with pytest.raises(RuntimeError, match="Unsupported state schema 8"):
         Store(client.config.state_dir)

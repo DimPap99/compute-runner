@@ -15,6 +15,8 @@ compute-runner agent logs JOB_ID --tail 50 --max-bytes 8192
 compute-runner agent wait --batch BATCH_ID --timeout 300
 compute-runner agent outputs JOB_ID
 compute-runner agent runtime JOB_ID
+compute-runner agent estimate examples/batch.yaml
+compute-runner agent estimate JOB_ID
 compute-runner agent continue JOB_ID --request-key continue-1
 compute-runner agent accounts
 compute-runner agent running --resource gpu
@@ -27,7 +29,7 @@ compute-runner agent health
 
 `agent overview` is the place to start. In one local call it returns the worker's health, job counts by state (overall, and per account under each account's `jobs`), each account's slots, free slots and GPU time with `totals`, how many runs hold slots (`running`, with `counts` by resource), and `attention`: how many jobs wait on someone (blocked, needing attention, with failed downloads, or pending with a `suggested_account`) and the newest of them, at most `--limit` (default 10).
 
-`--dry-run` returns aggregate file sizes, file counts, and resource counts without queueing jobs. The response includes `total`, `experiment_dirs`, `files`, `bytes`, `gpu_jobs`, `internet_jobs`, and `private`. Use the standard `compute-runner submit --dry-run` command for individual filenames.
+`--dry-run` returns aggregate file sizes, file counts, and resource counts without queueing jobs. The response includes `total`, `experiment_dirs`, `files`, `bytes`, `gpu_jobs`, `internet_jobs`, `private`, and `estimates`: what [`agent estimate`](#estimates) returns as `jobs` for the first 20 jobs. Use the standard `compute-runner submit --dry-run` command for individual filenames; it lists each job's `estimates` too.
 
 ## Submission keys
 
@@ -46,11 +48,11 @@ compute-runner agent retry --batch BATCH_ID --state failed --request-key rerun-f
 
 A retry of several jobs, or of a batch's jobs in the given states, queues them as one new batch, or none when one of them cannot be rerun.
 
-`agent submit`, `agent retry` and `agent continue` accept `--account`. An explicit account is part of the request, so a replay must repeat it; requests without one keep their original fingerprint.
+`agent submit`, `agent retry` and `agent continue` accept `--account`. An explicit account is part of the request, so a replay must repeat it; requests without one keep their original fingerprint. Naming an account, there or with `agent move`, pins the job to it, so [placement](operations.md#placement) never moves it; a retry or continuation without `--account` keeps its parent's pin.
 
 ## Accounts
 
-`agent accounts` reads local state only. It returns `failover`, `default`, and for each account in preference order: `id`, `provider`, `cpu` and `gpu` (`used`, `limit`, and `free`: slots a new job could take now, null while the account's runs are unknown), `gpu_quota_limited` (false on SSH machines, which have no GPU time limit), `gpu_quota_seconds` and `checked_age_seconds` from the worker's last check (null when not checked yet), `gpu_refresh_at` (when Kaggle restores GPU time) and `devices` (an SSH machine's GPU models) when known, and `error` when that check failed. `used` counts this queue's runs and other runs the worker discovered; `free` applies the worker's own admission rule. `totals` adds up `cpu` and `gpu` and `gpu_quota_seconds` over every account; `complete` is false while some account is unknown, so the sums are lower bounds.
+`agent accounts` reads local state only. It returns `failover`, `placement` (`preference`, or `estimate` when the worker places jobs that are not pinned by their estimates; see [Operations](operations.md#placement)), `default`, and for each account in preference order: `id`, `provider`, `cpu` and `gpu` (`used`, `limit`, and `free`: slots a new job could take now, null while the account's runs are unknown), `gpu_quota_limited` (false on SSH machines, which have no GPU time limit), `gpu_quota_seconds` and `checked_age_seconds` from the worker's last check (null when not checked yet), `gpu_refresh_at` (when Kaggle restores GPU time) and `devices` (an SSH machine's GPU models) when known, and `error` when that check failed. `used` counts this queue's runs and other runs the worker discovered; `free` applies the worker's own admission rule. `totals` adds up `cpu` and `gpu` and `gpu_quota_seconds` over every account; `complete` is false while some account is unknown, so the sums are lower bounds.
 
 `agent running` lists the runs holding each account's slots: this queue's jobs (`job_id`, `name`, `state`, `elapsed_seconds`, `url`), then runs started elsewhere, which have no `job_id`. `--resource cpu` or `gpu` keeps runs holding that pool, and a discovered run of unknown resource holds both. `discovery` gives each account's check age and error.
 
@@ -86,6 +88,7 @@ Each job summary contains:
 | `suggested_account` | Another account that can start a waiting job now (failover `ask`) |
 | `suggested_transfer` | Moving to `suggested_account` would copy datasets it cannot read |
 | `parent_id` | Original job ID for a retry |
+| `estimate` | What earlier runs say, when they say anything: `run`, the expected seconds of the workload, and `runs`, how many runs that rests on; a launched job also has `finish`, when it should end (local ISO time, to the minute). See [Estimates](#estimates) |
 
 Optional fields are omitted when unavailable. Jobs created before batch support have a null `batch_id` and no `batch_index`. Batch status preserves input order. Status queries accept at most 100 explicit job IDs. Job names and resource labels are limited to 100 characters.
 
@@ -147,6 +150,29 @@ compute-runner agent runtime JOB_ID
 
 `runtime` returns what a job asked for (`requested`: `gpu`, `accelerator`, and `memory_limit` in bytes and `core_limit` when set) and `usage`: one entry per downloaded attempt, read from the queue without a remote call. Each has `attempt`, `account`, `state` and `cause`; `seconds` of the workload phase and `setup_seconds` of the phases before it; `cpu_seconds`, `mean_cores` and `peak_cores`; `memory_peak` (the run's processes' summed proportional set size, sampled) and `gpu_memory_peak` (summed over its GPUs) in bytes; `charged_peak_bytes` (the cgroup's peak, which includes page cache) and `oom_kills` where a cgroup was read; `method` (`cgroup` or `proc`); `phases`, `gpus` and `limits` (with `enforced`); `final` (false when the run ended before its last save); and the `machine` profile. For a submitted Kaggle job it also returns the accelerator Kaggle saved for the notebook (`provider`) and its session status. Job summaries carry only the `cause`.
 
+## Estimates
+
+```bash
+compute-runner agent estimate /path/train.py --name cifar10-resnet18 --param lr=0.01
+compute-runner agent estimate JOB_ID
+```
+
+`estimate` takes a workload with the same options as `agent submit`, or the ID of a queued job, and returns what earlier runs say it would take on each account. It reads local state only and queues nothing. The response has `total` (jobs in the workload; `--limit`, default 20, bounds how many are listed) and `jobs`, each with `name`, `params` and `accounts`; a job ID also returns `job_id`. `accounts` lists every account whose provider accepts the job, in preference order. Each entry has:
+
+| Field | Meaning |
+| --- | --- |
+| `account` | The account |
+| `run` | Seconds of the workload phase: the expected `seconds`, and `low` and `high`, an interval meant to hold 90% of single runs |
+| `setup` | Expected seconds before the workload starts: installs and restores, and the provider's queue and boot |
+| `upload` | Expected seconds to upload the code and inputs the account does not hold yet; 0 when unknown |
+| `start` | When the account's earliest slot of the job's resource should be free, as the worker's last discovery saw it (local ISO time, to the minute); null when nothing says when, such as while runs started elsewhere hold every slot |
+| `finish` | `start` plus upload, setup and run |
+| `category` | Which earlier runs the estimate rests on, from the most specific: `name+params+source+account`, `name+params+account`, `name+account`, `name+params`, `name` (the last two use other accounts' runs, scaled by how fast each account ran the same workloads) |
+| `runs` | How many earlier runs that category holds (at most 20, the newest) |
+| `memory_peak` | The largest peak memory of those runs, in bytes, or null |
+
+An account without an estimate has `run: null` and a `note`; an estimate needs at least 2 similar runs that succeeded. Estimates are rough: even good history-based predictions are off by 41–65% of the mean run time (Smith et al. 1998). Each `start` is that account's earliest slot on its own, without the other jobs of the same workload.
+
 ## Python access
 
 ```python
@@ -170,7 +196,8 @@ cursor = page["cursor"]
 | Method | Result |
 | --- | --- |
 | `submit(specs, request_key=..., account=None)` | Batch status and replay flag |
-| `preview(specs, account=None)` | Aggregate upload inventory |
+| `preview(specs, account=None)` | Aggregate upload inventory, with estimates for the first 20 jobs |
+| `estimate(specs=None, job_id=None, account=None, limit=20)` | Each account's estimate for a workload's jobs or a queued job |
 | `overview(limit=10)` | Worker, job counts, accounts with totals, runs holding slots, and jobs waiting on someone |
 | `status(job_ids=None, batch_id=None, states=None, account=None, resource=None, limit=20, offset=0)` | Paginated job summaries and counts |
 | `changes(after=0, batch_id=None, limit=20)` | Changed jobs and the next event cursor |

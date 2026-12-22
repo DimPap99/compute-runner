@@ -15,7 +15,7 @@ Everything the application offers goes through `compute-runner` commands: packag
 
 | Action | Commands | When |
 | --- | --- | --- |
-| Read state | `agent overview`, `status`, `changes`, `accounts`, `running`, `outputs`, `health`, `wait`, `logs`, `cleanup`, `submit --dry-run` | Freely. All are local except `logs` and `cleanup`, which read the providers |
+| Read state | `agent overview`, `status`, `changes`, `accounts`, `running`, `estimate`, `outputs`, `health`, `wait`, `logs`, `cleanup`, `submit --dry-run` | Freely. All are local except `logs` and `cleanup`, which read the providers |
 | Queue requested work | `agent submit` | For work the user asked to run. It spends the account's compute; enable `--gpu` or `--internet` only when the workload needs them |
 | Start processing | `compute-runner service start` | When `worker.running` is false and the user's request needs the queue to progress |
 | Choose or change account | `--account` on `submit`/`retry`/`continue`, `agent move` | See [Accounts](#accounts) |
@@ -48,7 +48,7 @@ Do not ask this question for a stateless workload that has no meaningful progres
 
 `compute-runner agent accounts` lists the accounts in preference order (the first is the default), the `failover` policy, CPU/GPU slots `used`, `limit` and `free` per account (free is what the worker would start now; null while unknown), the last known `gpu_quota_seconds` (`gpu_quota_limited: false` marks SSH machines, which have no GPU time limit; otherwise null means not checked yet) and `gpu_refresh_at`, and `totals` over every account. It makes no remote calls. Check it before GPU work or when choosing where to run. `compute-runner agent running` lists what holds the slots, including runs started outside this queue (no `job_id`).
 
-Omit `--account` to use the default. Pass another account to `agent submit` or `agent retry` when the user named or approved it; with `failover: auto` you may also pick one that `agent accounts` shows with free slots.
+Omit `--account` to use the default. Pass another account to `agent submit` or `agent retry` when the user named or approved it; with `failover: auto` you may also pick one that `agent accounts` shows with free slots. Naming an account pins the job there; see [Estimates and placement](#estimates-and-placement).
 
 When a job cannot start on its account (slots busy, GPU quota exhausted, a launch rejected, account unavailable), the policy decides:
 
@@ -59,6 +59,12 @@ When a job cannot start on its account (slots busy, GPU quota exhausted, a launc
 Only jobs that have not been submitted can move, and moving uploads their local inputs again.
 
 An account may be unable to read a job's dataset, such as another account's private dataset. When a suggestion needs a copy, the summary also shows `suggested_transfer: true`: tell the user which datasets would be copied to that account and move with `--transfer` only after they approve. A job whose own account cannot read a dataset is `blocked`, and its `error` names an account that can: ask the user whether to move the job there, or to copy the dataset (`compute-runner agent move JOB_ID --account ITS_ACCOUNT --transfer`). The user can allow copies for every job with `compute-runner init --transfer`. A retry or continuation on the same account keeps an approved copy; on another account, ask again. Only datasets given as aliased `inputs` can be copied. A job is also `blocked`, before anything runs, when no connected account can find a dataset (a wrong reference, a version that does not exist, or no access); its `error` says so. Show the user the reference and ask them to correct it or to give one of the accounts access, then submit the corrected workload and cancel the blocked one, or `agent retry` the job if only access changed. Do not guess a different dataset. The worker reads accounts and settings when it starts: after the user adds an account or changes a setting, `compute-runner service restart` applies it (ask first, as it is the user's decision). A job whose `reason` says its account is unknown to the running worker needs that restart.
+
+## Estimates and placement
+
+`compute-runner agent estimate WORKLOAD` (with the same options as `agent submit`) or `compute-runner agent estimate JOB_ID` says what earlier runs predict, per account that can run the job, without queueing anything; `agent submit --dry-run` includes the same under `estimates`. Each account's entry gives `run` (expected `seconds` of the workload, and `low`–`high`, meant to hold 9 runs in 10), `setup` and `upload` seconds, `start` (when its earliest slot should be free; null when unknown) and `finish`, the `category` of earlier runs it rests on and how many (`runs`), and `memory_peak` in bytes. An account with `run: null` has no estimate: fewer than 2 similar runs succeeded. Job summaries carry a compact `estimate`: `run` and `runs`, and `finish` once launched. Estimates are rough: even good predictions from history err by 41–65% of the mean run time. Say so when you quote one, give the interval rather than a single figure, and never promise a finish time.
+
+`agent accounts` shows `placement`, the user's setting (`compute-runner init --placement`, run only when the user asks). With `preference` (the default) jobs run on their account and failover applies. With `estimate`, the worker itself moves each queued job that is not pinned to the account where it should finish soonest, and a job waiting for a faster slot says so in its `reason`: report where it ran. A job is pinned when its request names an account (`--account` on `submit`, `retry` or `continue`, or `agent move`), and a retry or continuation without `--account` keeps its parent's pin. So pass `--account` only when the user named or approved one: it stops placement from choosing.
 
 ## Submit
 

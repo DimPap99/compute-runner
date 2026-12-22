@@ -56,8 +56,9 @@ class DatasetAccess(Component):
                 missing.append(key)
         return missing
 
-    def attach(self, job: JobRecord, key: str, dataset_provider: str, ref: str) -> str | None:
-        """What to attach for one dataset: pinned on the job's account, or an uploaded copy.
+    def attach(self, job: JobRecord, key: str, dataset_provider: str, ref: str, upload) -> str | None:
+        """What to attach for one dataset: pinned on the job's account, or a copy that upload(bundle)
+        makes available there (the Preparer's, which times it).
 
         None while a copy is still processing. A dataset that no configured account can find
         blocks the job before anything runs, so a wrong reference is fixed instead of launched.
@@ -72,8 +73,7 @@ class DatasetAccess(Component):
             copied = self._copy_for(job, alias, dataset_provider, ref)
             job.transfers[alias] = copied
             self.store.update(job.id, expected={"preparing"}, transfers=job.transfers)
-        self.heartbeat(stage="uploading", job_id=job.id)
-        return provider.ensure_bundle(copied)
+        return upload(copied)
 
     def _copy_for(self, job: JobRecord, alias: str | None, dataset_provider: str, ref: str) -> dict:
         """A local copy of a dataset the job's account cannot read, if another can and copying is allowed."""

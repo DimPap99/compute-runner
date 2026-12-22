@@ -74,8 +74,11 @@ def workload_options(command):
 
     The command declares source (a Path argument) and specs (list[JobSpec]); the options in
     WORKLOAD appear between source and its own options, so every submit command takes the same.
+    A command whose specs default to None also takes a job ID as source: a source that is no
+    file or folder reaches it as given, with specs None.
     """
     signature = inspect.signature(command, eval_str=True)
+    takes_jobs = signature.parameters["specs"].default is None
     own = [parameter for name, parameter in signature.parameters.items() if name != "specs"]
     split = [parameter.name for parameter in own].index("source") + 1
     keyword = inspect.Parameter.KEYWORD_ONLY
@@ -87,7 +90,12 @@ def workload_options(command):
     @functools.wraps(command)
     def wrapped(**options):
         workload = {name: options.pop(name) for name in WORKLOAD}
-        return command(specs=workload_specs(Path(options["source"]), **workload), **options)
+        source = Path(options["source"])
+        if takes_jobs and not source.exists():
+            if any(value is not None for value in workload.values()):
+                raise ValueError(f"No workload at {source}; workload options need one")
+            return command(specs=None, **options)
+        return command(specs=workload_specs(source, **workload), **options)
 
     wrapped.__signature__ = signature.replace(parameters=[*own[:split], *added, *rest])
     return wrapped

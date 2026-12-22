@@ -1,4 +1,8 @@
-"""Placing pending jobs: in order within each account's pool, moving them when failover allows."""
+"""Placing pending jobs: in order within each account's pool, moving them when failover allows.
+
+With placement "estimate", jobs that are not pinned to an account go where placement maps them
+(see placement.py); every other job takes the path above.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +10,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from ..models import ACTIVE, ENDED, PENDING, JobRecord, Pool
+from ..models import ACTIVE, PENDING, JobRecord, Pool
 from .capacity import Capacity, Discoverer, waiting_for_capacity
 from .context import Component
 from .datasets import DatasetAccess
+from .placement import Placed, Placement
 from .preparation import Preparer
 from .submission import Submitter
 
@@ -50,13 +55,16 @@ class Dispatcher(Component):
     ):
         super().__init__(context)
         self.discoverer = discoverer
-        self.datasets = datasets
         self.preparer = preparer
         self.submitter = submitter
         self.stop = stop
+        # Which accounts a job can reach, for failover too, and where it should start (D-6).
+        self.placement = Placement(context, datasets=datasets)
 
     def dispatch(self, pending: list[JobRecord]) -> None:
         cycle = Cycle()
+        now = time.time()
+        placed = self._map(pending, now) if self.config.placement == "estimate" else {}
         configured = {account.id for account in self.config.accounts}
         for original in pending:
             if self.stop.is_set():
@@ -70,7 +78,40 @@ class Dispatcher(Component):
                     job, f"Account {job.account} is unknown to the running worker; restart it or move the job"
                 )
                 continue
-            self._place(job, cycle)
+            if job.id in placed and job.state == "queued" and not job.pinned:
+                self._start_placed(job, placed[job.id], cycle, now)
+            else:
+                self._place(job, cycle)
+
+    def _map(self, pending: list[JobRecord], now: float) -> dict[str, Placed]:
+        """Placement's choice for the jobs it may move, over every account's latest discovery."""
+        for account in self.config.accounts:
+            self.discoverer.refresh(account.id)
+        return self.placement.map(pending, self._capacity(), now)
+
+    def _start_placed(self, job: JobRecord, placed: Placed, cycle: Cycle, now: float) -> None:
+        """Start a job on the slot placement chose when that slot is free now, moving the job there if
+        needed; otherwise it waits, and is mapped again next cycle.
+
+        The account must also admit it now, counting jobs preparing there and any capacity rejection
+        this cycle: the provider is authoritative, and an estimate can see a busy slot as free.
+        """
+        key = (placed.account, job.pool)
+        wait = cycle.waiting.get(key)
+        if placed.start > now:
+            reason = placed.waiting(job.pool)
+        elif wait and wait.account_unavailable:
+            reason = wait.reason
+        else:
+            reason = self.obstacle(*key, reserve=True)
+        if reason:
+            self._hold(job, reason)
+            return
+        if placed.account != job.account:
+            job = self.store.place(job.id, placed.account, placed.moved(job.account))
+            if job is None:  # It changed meanwhile, such as by a cancellation.
+                return
+        self._start(job, cycle)
 
     def _place(self, job: JobRecord, cycle: Cycle) -> None:
         key = (job.account, job.pool)
@@ -146,38 +187,26 @@ class Dispatcher(Component):
         Only aliased inputs can be copied. (None, False) when no account fits.
 
         targets caches each account's availability for this cycle. Work already preparing
-        there counts, so a burst moves no more jobs than an account can start. An account
-        that rejected one of the job's launches, or lost one of its runs, is skipped, so a job
-        cannot bounce between two full or failing accounts.
+        there counts, so a burst moves no more jobs than an account can start. Which accounts
+        the job can reach at all is Placement.reach's rule.
         """
-        ended = {attempt.account for attempt in job.attempts if attempt.state in ENDED}
         fallback = None
         for account in self.config.accounts:
-            if (
-                account.id == job.account
-                or account.id in ended
-                or not self._available(account.id, job, targets)
-            ):
+            if account.id == job.account or not self._available(account.id, job.pool, targets):
                 continue
-            missing = self.datasets.unreadable(job, account.id)
-            if missing == []:
+            copy = self.placement.reach(job, account.id)
+            if copy is False:
                 return account.id, False
-            if missing and fallback is None and all(key.startswith("input:") for key in missing):
+            if copy and fallback is None:
                 fallback = account.id
         return fallback, fallback is not None
 
-    def _available(self, account: str, job: JobRecord, targets: dict) -> bool:
-        """Whether the account could start the job now: free there, and able to run its spec."""
-        key = (account, job.pool)
+    def _available(self, account: str, pool: Pool, targets: dict) -> bool:
+        """Whether the account could start a run of the pool now."""
+        key = (account, pool)
         if key not in targets:
-            targets[key] = self.obstacle(account, job.pool, reserve=True) is None
-        if not targets[key]:
-            return False
-        try:
-            self.provider(account).check(job.spec)
-        except ValueError:
-            return False
-        return True
+            targets[key] = self.obstacle(account, pool, reserve=True) is None
+        return targets[key]
 
     def _hold(self, job: JobRecord, reason: str, suggested: str | None = None, copy: bool = False) -> None:
         """Keep a pending job waiting, with a visible reason and an account that could start it now."""

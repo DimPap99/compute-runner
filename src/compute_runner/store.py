@@ -191,6 +191,27 @@ def _shaped(value, kind):
     return value if isinstance(value, kind) else kind()
 
 
+def params_key(params: dict) -> str:
+    """A job's parameters as usage rows keep them, so estimates find runs with equal parameters."""
+    return _compact_json(params, sort_keys=True)
+
+
+# The usage rows estimates learn from (D-5): runs that succeeded, whose usage record is final and
+# measured the workload phase.
+HISTORY = "state='succeeded' AND json_extract(detail,'$.final')=1 AND seconds IS NOT NULL"
+# A bundle call shorter than this found the bundle on the account rather than transferring it, so
+# it times no upload.
+MIN_UPLOAD_SECONDS = 1.0
+
+
+def _newest(table: str, columns: str, where: str) -> str:
+    """A subquery of table's rows that match where, with each account's rows numbered n from its newest."""
+    return (
+        f"(SELECT account,{columns},ROW_NUMBER() OVER "
+        f"(PARTITION BY account ORDER BY recorded_at DESC,rowid DESC) AS n FROM {table} WHERE {where})"
+    )
+
+
 def vacuum(db) -> None:
     """Give the pages freed by deleted rows back to the file system.
 
@@ -231,9 +252,10 @@ class Store:
         version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
         # 3: job records name an account; 4: run folders, output receipts and dataset copies;
         # 5: records without file lists, which older versions read; 6: usage history and machine
-        # profiles, and attempts that may be lost, which version 5 cannot load. Older versions
-        # must not open newer queues.
-        if version not in {"1", "2", "3", "4", "5", "6"}:
+        # profiles, and attempts that may be lost, which version 5 cannot load; 7: upload times and
+        # each run's start delay, for estimates (D-5), a usage column version 6 cannot insert
+        # into. Older versions must not open newer queues.
+        if version not in {"1", "2", "3", "4", "5", "6", "7"}:
             raise RuntimeError(f"Unsupported state schema {version}; do not open with this version")
         db.executescript("""
             BEGIN IMMEDIATE;
@@ -274,17 +296,27 @@ class Store:
                 machine INTEGER REFERENCES machines(id), name TEXT NOT NULL, params TEXT NOT NULL,
                 source TEXT NOT NULL, pool TEXT NOT NULL, state TEXT NOT NULL, cause TEXT,
                 recorded_at REAL NOT NULL, seconds REAL, setup_seconds REAL, cpu_seconds REAL,
-                memory_peak INTEGER, gpu_memory_peak INTEGER, detail TEXT NOT NULL,
+                memory_peak INTEGER, gpu_memory_peak INTEGER, detail TEXT NOT NULL, start_delay REAL,
                 PRIMARY KEY (job_id, attempt)
             );
             CREATE INDEX IF NOT EXISTS usage_name ON usage(name, account);
-            UPDATE meta SET value='6' WHERE key='schema_version';
+            -- Bundles each account holds, and how long making each available took (D-5).
+            CREATE TABLE IF NOT EXISTS uploads (
+                account TEXT NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL,
+                seconds REAL NOT NULL, recorded_at REAL NOT NULL, PRIMARY KEY (account, digest)
+            );
+            UPDATE meta SET value='7' WHERE key='schema_version';
             COMMIT;
         """)
         if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
             # Schema 5: a receipt's path follows from its name (see results.OutputSink.place).
             db.execute("ALTER TABLE outputs DROP COLUMN path")
             db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        if "start_delay" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
+            # Schema 7; appended last, as in a new queue's table, so rows insert alike in both.
+            db.execute("ALTER TABLE usage ADD COLUMN start_delay REAL")
+        db.execute("COMMIT")
         if int(Store.meta_value(db, "compacted", 0)) < COMPACTED:
             Store._compact(db)
 
@@ -474,9 +506,11 @@ class Store:
         runs: name, params, source digest and pool. Its machine's profile is kept once per account.
 
         seconds is the workload phase, setup_seconds the phases before it; gpu_memory_peak sums the
-        run's GPUs. Recording an attempt again replaces its row.
+        run's GPUs; start_delay is the time from the provider accepting the run to reporting it
+        running (its queue and boot), on the worker's clock. Recording an attempt again replaces its row.
         """
         attempt = next(attempt for attempt in job.attempts if attempt.number == attempt_number)
+        known = attempt.accepted_at is not None and attempt.running_at is not None
         phases = {name: _figure(value) for name, value in _shaped(usage.get("phases"), dict).items()}
         setup = [value for name, value in phases.items() if name != "workload" and value is not None]
         gpus = [
@@ -489,14 +523,14 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             machine = self._machine(db, attempt.account, profile, now) if profile else None
             db.execute(
-                "INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     job.id,
                     attempt.number,
                     attempt.account,
                     machine,
                     job.spec.name,
-                    _compact_json(job.spec.params, sort_keys=True),
+                    params_key(job.spec.params),
                     job.snapshot["source"]["digest"],
                     job.pool,
                     job.state,
@@ -508,6 +542,7 @@ class Store:
                     _figure(usage.get("memory_peak_bytes")),
                     sum(gpus) if gpus else None,
                     _compact_json({key: usage[key] for key in USAGE_DETAIL if key in usage}, sort_keys=True),
+                    attempt.running_at - attempt.accepted_at if known else None,
                 ),
             )
 
@@ -536,6 +571,89 @@ class Store:
             | {"machine": json.loads(row[-1] or "null")}
             for row in rows
         ]
+
+    def machine_memory(self) -> dict[str, int]:
+        """The most memory any run on each account could use: the largest memory_bytes among its
+        machine profiles. A profile is a run's view, which a job's memory limit or a provider's
+        session type can make smaller than the machine (see runtime.Usage)."""
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT account,MAX(json_extract(profile,'$.memory_bytes')) FROM machines "
+                "GROUP BY account HAVING MAX(json_extract(profile,'$.memory_bytes')) IS NOT NULL"
+            ).fetchall()
+        return dict(rows)
+
+    # Readers for estimates (see estimates.py); each is one query.
+
+    def history(self, name: str, pool: str) -> list[dict]:
+        """The HISTORY rows of one workload name and pool, newest first, with what categories compare."""
+        columns = ("account", "params", "source", "seconds", "memory_peak", "gpu_memory_peak")
+        with self.connection() as db:
+            rows = db.execute(
+                f"SELECT {','.join(columns)} FROM usage WHERE name=? AND pool=? AND {HISTORY} "
+                "ORDER BY recorded_at DESC,rowid DESC",
+                (name, pool),
+            ).fetchall()
+        return [dict(zip(columns, row, strict=True)) for row in rows]
+
+    def group_means(self, pool: str) -> list[tuple[str, str, str, str, float]]:
+        """(name, params, source, account, mean seconds) over the HISTORY rows of a pool: what speed
+        factors compare."""
+        with self.connection() as db:
+            return db.execute(
+                f"SELECT name,params,source,account,AVG(seconds) FROM usage WHERE pool=? AND {HISTORY} "
+                "GROUP BY name,params,source,account",
+                (pool,),
+            ).fetchall()
+
+    def setup_times(self, pool: str, recent: int) -> dict[str, tuple[float | None, float | None]]:
+        """Per account, the mean setup_seconds and mean start_delay of its newest HISTORY rows of a pool
+        (at most recent of them, any name); None where none of them has the figure."""
+        rows = _newest("usage", "setup_seconds,start_delay", f"pool=? AND {HISTORY}")
+        with self.connection() as db:
+            found = db.execute(
+                f"SELECT account,AVG(setup_seconds),AVG(start_delay) FROM {rows} WHERE n<=? GROUP BY account",
+                (pool, recent),
+            ).fetchall()
+        return {account: (setup, delay) for account, setup, delay in found}
+
+    def record_upload(self, account: str, digest: str, *, bytes: int, seconds: float) -> None:
+        """Note that the account holds a bundle, and how long making it available took.
+
+        A call shorter than MIN_UPLOAD_SECONDS only found the bundle there, so it keeps a row
+        that timed a transfer.
+        """
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO uploads VALUES (?,?,?,?,?) ON CONFLICT(account,digest) DO UPDATE SET "
+                "bytes=excluded.bytes,seconds=excluded.seconds,recorded_at=excluded.recorded_at "
+                "WHERE excluded.seconds>=?",
+                (account, digest, bytes, seconds, time.time(), MIN_UPLOAD_SECONDS),
+            )
+
+    def uploaded(self, account: str, digests) -> set[str]:
+        """Which of the digests the account holds, as far as record_upload saw."""
+        digests = list(digests)
+        if not digests:
+            return set()
+        marks = ",".join("?" * len(digests))
+        with self.connection() as db:
+            rows = db.execute(
+                f"SELECT digest FROM uploads WHERE account=? AND digest IN ({marks})", [account, *digests]
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    def upload_rates(self, recent: int) -> dict[str, float]:
+        """Each account's upload rate in bytes per second: the bytes over the seconds of its newest
+        timed uploads (at least MIN_UPLOAD_SECONDS; at most recent of them)."""
+        rows = _newest("uploads", "bytes,seconds", "seconds>=?")
+        with self.connection() as db:
+            found = db.execute(
+                f"SELECT account,SUM(bytes)/SUM(seconds) FROM {rows} WHERE n<=? "
+                "GROUP BY account HAVING SUM(bytes)>0",
+                (MIN_UPLOAD_SECONDS, recent),
+            ).fetchall()
+        return dict(found)
 
     def dataset_copy(self, source) -> dict | None:
         """The local bundle made from a provider dataset version, if one was made."""
@@ -787,13 +905,17 @@ class Store:
                 self._event(db, job, job.error or job.wait_reason or job.download_state)
             return job
 
-    def place(self, job_id: str, account: str, reason: str, *, transfer=None) -> JobRecord | None:
+    def place(
+        self, job_id: str, account: str, reason: str, *, transfer=None, pinned=None
+    ) -> JobRecord | None:
         """Put a job that has no remote run on another account; None if it changed meanwhile.
 
         Requeueing also stops a preparation in progress, whose updates expect "preparing".
-        transfer, when given, sets whether its datasets may be copied there.
+        transfer, when given, sets whether its datasets may be copied there, and pinned whether
+        placement may move it again (D-6).
         """
-        changes = {} if transfer is None else {"transfer": transfer}
+        given = {"transfer": transfer, "pinned": pinned}
+        changes = {key: value for key, value in given.items() if value is not None}
         return self.update(
             job_id,
             expected=MOVABLE,

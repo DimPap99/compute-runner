@@ -2,7 +2,8 @@
 
 capacity: each account's slots and discovered runs. datasets: attaching or copying datasets.
 preparation: uploads before launch. submission: launching attempts. polling: following runs.
-dispatch: placing pending jobs, with failover. downloads: collecting outputs. loop: the Worker.
+dispatch: placing pending jobs, with failover. placement: where jobs not pinned to an account start,
+by estimates. downloads: collecting outputs. loop: the Worker.
 """
 
 from .capacity import DISCOVERY, Capacity, Discovery, DiscoveryFile, waiting_for_capacity

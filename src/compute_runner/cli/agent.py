@@ -161,6 +161,25 @@ def health(ctx: typer.Context):
     return {"schema_version": 1, "worker": agent(ctx).health()}
 
 
+@agent_app.command("estimate")
+@response
+@workload_options
+def estimate(
+    ctx: typer.Context,
+    source: Annotated[Path, typer.Argument(help="A workload, as for submit, or a job ID")],
+    specs: list[JobSpec] | None = None,
+    account: Annotated[
+        str | None, typer.Option(help="Account ID the workload would be submitted to; default: the first")
+    ] = None,
+    limit: int = 20,
+):
+    """What earlier runs say a workload (as for submit) or a job ID would take, start and finish on each
+    account that can run it; local, queues nothing."""
+    if specs is None:
+        return agent(ctx).estimate(job_id=str(source))
+    return agent(ctx).estimate(specs, account=account, limit=limit)
+
+
 # Changing work --------------------------------------------------------------------------------
 
 

@@ -7,17 +7,20 @@ import time
 
 import yaml
 
+from .estimates import MIN_RUNS, Estimator
 from .logcache import LogCache
-from .models import checked_states
+from .models import ACTIVE, HALTED, PENDING, checked_states
 from .providers import short
 from .results import RUN_LOG, RUN_RECORD, listed_outputs
 from .views import CapacityView
+from .worker.placement import Slots, accepts, clock
 
 # Operation failures reported to callers as a message; anything else is a bug and keeps its traceback.
 ERRORS = (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, yaml.YAMLError)
 
 
-def summary(job):
+def summary(job, estimate=None):
+    """A job's compact summary; estimate is expected()'s, when the response has one."""
     value = dict(
         id=job.id,
         name=short(job.spec.name, 100),
@@ -41,10 +44,69 @@ def summary(job):
         "download_error": short(job.download_error),
         "url": job.url,
         "parent_id": job.parent_id,
+        "estimate": estimate,
     }.items():
         if item not in (None, "", {}):
             value[key] = item
     return value
+
+
+def expected(job, estimator, now) -> dict | None:
+    """What earlier runs say of a pending or launched job (D-7): its run's expected seconds and how
+    many runs that rests on, and for a launched job when it should finish; None without an estimate."""
+    launched = job.state in ACTIVE - HALTED and bool(job.attempts)
+    if job.state not in PENDING and not launched:
+        return None
+    found = estimator.estimate(job, job.attempts[-1].account if launched else job.account)
+    if found is None:
+        return None
+    value = dict(run=round(found.seconds), runs=found.runs)
+    if launched and (left := estimator.remaining(job, now)) is not None:
+        value["finish"] = clock(now + left)
+    return value
+
+
+class Estimates:
+    """Each account's estimate for jobs, and when they could start and finish there (D-7).
+
+    One Estimator and one slot model serve a whole response; both read local state only, the slots
+    from the worker's last discovery, as the other views do.
+    """
+
+    def __init__(self, client):
+        view = CapacityView(client)
+        self.client, self.now = client, view.now
+        self.estimator = Estimator(client.store, client.config)
+        self.slots = Slots.build(view.capacity, self.estimator, client.store.list({"preparing"}), self.now)
+
+    def job(self, job) -> dict:
+        """The job's name and parameters, and an entry for each account that can run its spec."""
+        accounts = [
+            self._account(job, account.id)
+            for account in self.client.config.accounts
+            if accepts(self.client.provider(account.id), job.spec)
+        ]
+        return dict(name=short(job.spec.name, 100), params=job.spec.params, accounts=accounts)
+
+    def _account(self, job, account: str) -> dict:
+        found = self.estimator.estimate(job, account)
+        if found is None:
+            return dict(
+                account=account, run=None, note=f"No estimate: fewer than {MIN_RUNS} similar earlier runs"
+            )
+        # The earliest slot there, without the others this response estimates.
+        start = self.slots.earliest((account, job.pool))
+        return dict(
+            account=account,
+            run=dict(seconds=round(found.seconds), low=round(found.low), high=round(found.high)),
+            setup=round(found.setup),
+            upload=round(found.upload),
+            start=clock(start),
+            finish=clock(start + found.total),
+            category=found.category,
+            runs=found.runs,
+            memory_peak=found.memory_peak,
+        )
 
 
 def _page_bounds(limit, offset=0):
@@ -66,7 +128,11 @@ class AgentClient:
 
     def _jobs(self, jobs):
         batches = self.client.store.batch_positions([job.id for job in jobs])
-        return [summary(job) | self._batch_fields(batches.get(job.id)) for job in jobs]
+        estimator, now = Estimator(self.client.store, self.client.config), time.time()
+        return [
+            summary(job, expected(job, estimator, now)) | self._batch_fields(batches.get(job.id))
+            for job in jobs
+        ]
 
     @staticmethod
     def _batch_fields(found):
@@ -158,6 +224,7 @@ class AgentClient:
         return dict(
             schema_version=1,
             failover=self.client.config.failover,
+            placement=self.client.config.placement,
             default=rows[0]["id"] if rows else None,
             accounts=rows,
             totals=view.totals(rows),
@@ -271,7 +338,8 @@ class AgentClient:
         return self._batch_status(self.client.submit_batch(specs, request_key=request_key, account=account))
 
     def preview(self, specs, *, account=None):
-        """Small upload inventory; no snapshots, queue writes, or remote calls."""
+        """Small upload inventory, and estimate()'s jobs (the first 20); no snapshots, queue writes,
+        or remote calls."""
         self.client.check_batch_size(specs)
         plans = [self.client.preview(spec, account) for spec in specs]
         return dict(
@@ -284,7 +352,30 @@ class AgentClient:
             gpu_jobs=sum(spec.gpu for spec in specs),
             internet_jobs=sum(spec.internet for spec in specs),
             private=True,
+            estimates=self.estimate(specs, account=account)["jobs"],
         )
+
+    def estimate(self, specs=None, *, job_id=None, account=None, limit=20):
+        """What earlier runs say a workload's jobs, or a queued job, would take on each account that
+        can run them, and when they could start and finish there (D-7). Local; queues nothing.
+
+        Give specs (submitted on account, as submit would) or job_id. At most limit jobs are listed,
+        of total; an account without an estimate says so.
+        """
+        _page_bounds(limit)
+        if (specs is None) == (job_id is None):
+            raise ValueError("Give either a workload or a job ID")
+        if job_id is None:
+            self.client.check_batch_size(specs)
+            jobs = [
+                self.client.draft(spec, self.client.preview(spec, account), account) for spec in specs[:limit]
+            ]
+            value = dict(schema_version=1, total=len(specs))
+        else:
+            jobs = [self.client.get(self.client.store.resolve_id(job_id))]
+            value = dict(schema_version=1, job_id=jobs[0].id, total=1)
+        view = Estimates(self.client)
+        return value | {"jobs": [view.job(job) for job in jobs]}
 
     def retry(self, job_ids=None, *, request_key, account=None, batch_id=None, states=None):
         """Queue finished or blocked jobs' saved code as new jobs, on their accounts unless one is given.

@@ -102,9 +102,13 @@ class Capacity:
     def limit(self, account: str, pool: Pool) -> int:
         return getattr(self.config.account(account), pool + "_limit")
 
+    def holders(self, account: str) -> list[JobRecord]:
+        """This queue's runs holding the account's slots."""
+        return [job for job in self.jobs if job.outstanding and job.attempts[-1].account == account]
+
     def used(self, account: str) -> dict[Pool, int]:
         """Runs holding the account's CPU and GPU slots. A run of unknown resource holds both."""
-        ours = [job for job in self.jobs if job.outstanding and job.attempts[-1].account == account]
+        ours = self.holders(account)
         refs = {job.remote_ref.lower() for job in ours}
         counts = {pool: sum(job.pool == pool for job in ours) for pool in POOLS}
         for ref, resource in self._found(account).runs.items():

@@ -58,6 +58,22 @@ class Client:
         experiment = self._experiment(spec)
         return describe(self._local(spec), skip=[experiment.parent]) | {"experiment_dir": str(experiment)}
 
+    def draft(self, spec: JobSpec, plan: dict, account: str | None = None) -> JobRecord:
+        """The job that submitting spec on account would queue, unsaved, to estimate it (D-7).
+
+        plan is the spec's preview. Nothing is snapshotted, so its bundles have sizes but no digests.
+        """
+
+        def bundle(part):
+            return dict(digest=None, bytes=part["bytes"])
+
+        saved = dict(
+            single_file=plan["single_file"],
+            source=bundle(plan),
+            inputs={alias: bundle(part) for alias, part in plan["inputs"].items()},
+        )
+        return self._new_job(spec, saved, self.config.account(account).id, Path(plan["experiment_dir"]))
+
     def _normalize(self, spec, account=None):
         """Absolute paths, job:ID inputs naming complete job IDs, and ssh inputs naming their machine.
 
@@ -151,7 +167,7 @@ class Client:
 
         Keys identify intent, not current file contents. New code needs a new key.
         A conflicting specification is rejected, even after the original batch finishes.
-        Jobs are placed on account, or on the first configured account.
+        Jobs are placed on account, which pins them there (D-6), or on the first configured account.
         """
         target = self.config.account(account).id
         self.check_batch_size(specs)
@@ -169,13 +185,15 @@ class Client:
         for spec in normalized:
             experiment = self._experiment(spec)
             saved = snapshot(self._local(spec), self.config.state_dir, skip=[experiment.parent])
-            jobs.append(self._new_job(spec, saved, target, experiment))
+            jobs.append(self._new_job(spec, saved, target, experiment, pinned=account is not None))
         return self._add(jobs, request_key, fingerprint)
 
-    def _new_job(self, spec, saved, account, experiment, parent: JobRecord | None = None):
+    def _new_job(self, spec, saved, account, experiment, parent: JobRecord | None = None, *, pinned=False):
         """A job for experiment; _add numbers its run folder when the batch commits.
 
-        A rerun of parent on its own account keeps the dataset copies the user allowed there.
+        pinned says the request named account, so placement never moves the job; a rerun of a
+        pinned parent stays pinned. A rerun of parent on its own account keeps the dataset copies
+        the user allowed there.
         """
         return JobRecord(
             id=uuid.uuid4().hex,
@@ -186,6 +204,7 @@ class Client:
             download_state="pending" if spec.auto_download else "disabled",
             parent_id=parent and parent.id,
             transfer=bool(parent and parent.transfer and parent.account == account),
+            pinned=pinned or bool(parent and parent.pinned),
         )
 
     def _add(self, jobs, request_key, fingerprint):
@@ -316,7 +335,8 @@ class Client:
     ) -> BatchRecord:
         """Rerun several jobs' saved snapshots as one batch, each on its account unless one is given.
 
-        Atomic: when one of them cannot be rerun, none is queued.
+        Atomic: when one of them cannot be rerun, none is queued. A given account pins the reruns;
+        without one, each keeps its job's pin.
         """
         if not job_ids:
             raise ValueError("Select at least one job to rerun")
@@ -342,7 +362,9 @@ class Client:
         target = account or self.config.account(job.account).id
         self.provider(target).check(job.spec)
         spec = job.spec.model_copy(deep=True)
-        return self._new_job(spec, job.snapshot, target, self._same_experiment(job), job)
+        return self._new_job(
+            spec, job.snapshot, target, self._same_experiment(job), job, pinned=bool(account)
+        )
 
     def _check_saved(self, job):
         """Make sure the job's saved bundles are there to run it again, rebuilding released ones."""
@@ -377,7 +399,8 @@ class Client:
 
         Reuses the job's saved code and inputs, attaches its downloaded KGR_OUTPUT_DIR/checkpoints
         as the input resume (only latest.json and the file it names), and passes --resume required.
-        Runs on the job's account unless another is given.
+        Runs on the job's account unless another is given, which pins it; without one it keeps the
+        job's pin.
         """
         explicit = account and self.config.account(account).id
         fingerprint = self._fingerprint({"continue": job_id}, request_key, explicit)
@@ -406,7 +429,7 @@ class Client:
         saved["inputs"]["resume"] = snapshot_bundle(
             folder, ["latest.json", checkpoint], self.config.state_dir / "bundles"
         )
-        new = self._new_job(spec, saved, target, self._same_experiment(job), job)
+        new = self._new_job(spec, saved, target, self._same_experiment(job), job, pinned=bool(explicit))
         return self._add([new], request_key, fingerprint)
 
     def continue_lost(self, job_id) -> JobRecord:
@@ -428,7 +451,7 @@ class Client:
         return self.continue_run(job_id, request_key=f"auto-continue:{job_id}")
 
     def move(self, job_id, account: str, *, transfer: bool = False) -> JobRecord:
-        """Place a job that has not been submitted on another configured account.
+        """Place a job that has not been submitted on another configured account, and pin it there.
 
         transfer allows copying datasets that account cannot read from one that can; it also
         applies to a job left on its account.
@@ -441,7 +464,8 @@ class Client:
             raise ValueError(f"Only jobs that have not been submitted can move; this one is {job.state}")
         self.provider(target).check(job.spec)
         reason = f"Moved from {job.account} on request" if target != job.account else "Dataset copies allowed"
-        moved = self.store.place(job_id, target, reason, transfer=transfer or job.transfer)
+        # Pinned in the same write, so a worker never sees it on its new account unpinned.
+        moved = self.store.place(job_id, target, reason, transfer=transfer or job.transfer, pinned=True)
         if moved is None:
             raise ValueError("Job changed state while moving; inspect its current status")
         return moved

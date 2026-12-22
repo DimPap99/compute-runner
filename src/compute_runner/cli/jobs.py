@@ -10,6 +10,7 @@ from typing import Annotated
 
 import typer
 
+from ..agent import Estimates
 from ..logcache import LogCache
 from ..models import HALTED, JobSpec
 from .common import client, full_id, output, selected
@@ -26,7 +27,8 @@ def submit(
     source: Path,
     specs: list[JobSpec],
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="List the files to upload; queue nothing")
+        bool,
+        typer.Option("--dry-run", help="List the files to upload and each account's estimate; queue nothing"),
     ] = False,
     request_key: Annotated[
         str | None, typer.Option(help="Stable key; reusing it replays the submission")
@@ -36,7 +38,11 @@ def submit(
     """Queue a script, notebook, project YAML or jobs: YAML; --dry-run lists the files to upload."""
     out = output(ctx)
     if dry_run:
-        out.emit([client(ctx).preview(spec, account) for spec in specs])
+        found, view, plans = client(ctx), Estimates(client(ctx)), []
+        for spec in specs:
+            plan = found.preview(spec, account)
+            plans.append(plan | {"estimates": view.job(found.draft(spec, plan, account))["accounts"]})
+        out.emit(plans)
         return
     jobs = client(ctx).submit_many(specs, request_key=request_key, account=account)
     if out.json:

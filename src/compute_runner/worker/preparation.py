@@ -24,6 +24,8 @@ class Preparer(Component):
     def __init__(self, context, datasets: DatasetAccess):
         super().__init__(context)
         self.datasets = datasets
+        # Seconds spent on each (account, digest) bundle by calls that have not returned its reference yet.
+        self._spent: dict[tuple[str, str], float] = {}
 
     def prepare(self, job: JobRecord) -> bool:
         """Whether the job is prepared and still preparing, so it can launch now.
@@ -58,7 +60,7 @@ class Preparer(Component):
             for key, bundle in provider.bundles_for(job).items()
         ]
         steps += [
-            (key, partial(self.datasets.attach, job, key, kind, ref))
+            (key, partial(self.datasets.attach, job, key, kind, ref, partial(self._upload, provider, job)))
             for key, (kind, ref) in self.datasets.attached(job).items()
         ]
         return all(self._obtain(job, refs, key, fetch) for key, fetch in steps)
@@ -84,8 +86,22 @@ class Preparer(Component):
         return True
 
     def _upload(self, provider, job: JobRecord, bundle: dict) -> str | None:
+        """Make a bundle available on the job's account, and record how long that took (D-5).
+
+        The time is what the calls for the bundle took until one returned its reference, without
+        the waits between them: Kaggle's first call uploads and returns None while Kaggle processes
+        the bundle, and a later call returns the reference.
+        """
         self.heartbeat(stage="uploading", job_id=job.id)
-        return provider.ensure_bundle(bundle)
+        key = (job.account, bundle["digest"])
+        started = time.monotonic()
+        ref = provider.ensure_bundle(bundle)
+        spent = self._spent.pop(key, 0.0) + time.monotonic() - started
+        if ref is None:
+            self._spent[key] = spent
+        else:
+            self.store.record_upload(job.account, bundle["digest"], bytes=bundle["bytes"], seconds=spent)
+        return ref
 
     def _preparing(self, job: JobRecord) -> bool:
         """Whether nobody moved or cancelled the job meanwhile."""

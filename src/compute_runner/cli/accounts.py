@@ -38,6 +38,14 @@ def initialize(
             "(move it). Default ask; unchanged when omitted"
         ),
     ] = None,
+    placement: Annotated[
+        str | None,
+        typer.Option(
+            help="Where jobs not pinned to an account start: preference (their account, or failover) "
+            "or estimate (where earlier runs say they finish soonest). Default preference; unchanged when "
+            "omitted"
+        ),
+    ] = None,
     poll_seconds: Annotated[float | None, typer.Option(help="Default 30; unchanged when omitted")] = None,
     strict: Annotated[
         bool | None,
@@ -78,8 +86,8 @@ def initialize(
         ),
     ] = None,
 ):
-    """Save worker-wide settings: failover, polling, strict mode, results, dataset copies, retention
-    and automatic continuation."""
+    """Save worker-wide settings: failover, placement, polling, strict mode, results, dataset copies,
+    retention and automatic continuation."""
     # "" and 0 restore these settings' defaults.
     unset = []
     if results_dir == "":
@@ -90,6 +98,7 @@ def initialize(
         ctx,
         unset=unset,
         failover=failover,
+        placement=placement,
         poll_seconds=poll_seconds,
         strict=strict,
         results_dir=Path(results_dir).expanduser().absolute() if results_dir else None,
@@ -102,6 +111,7 @@ def initialize(
             config=str(config_path()),
             state_dir=str(config.state_dir),
             failover=config.failover,
+            placement=config.placement,
             strict=config.strict,
             results_dir=str(config.results_dir or "results/ beside each workload's code"),
             transfer=config.transfer,
@@ -454,6 +464,7 @@ def doctor(ctx: typer.Context, offline: bool = False):
         credentials_file=str(credentials_path()),
         credentials={account.id: _credentials_source(account) for account in config.accounts},
         failover=config.failover,
+        placement=config.placement,
         transfer=config.transfer,
         results_dir=str(config.results_dir) if config.results_dir else None,
         state_dir=str(config.state_dir),
