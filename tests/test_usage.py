@@ -121,6 +121,21 @@ def test_d3_gpu_memory_is_the_runs_own_on_a_shared_machine_and_the_devices_on_ka
     assert record["gpus"][1]["mean_utilisation"] is None
 
 
+def test_d3_a_run_on_a_gpu_in_mig_mode_is_measured_through_the_parent_gpu(tmp_path, monkeypatch):
+    # Rows as a real H100 in MIG mode prints them (driver 590.48.01, capture of nvidia_gpu_exporter):
+    # no utilisation, and processes on its MIG devices listed with the parent GPU's UUID.
+    gpu, name = "GPU-00000000-0000-0000-0000-000000000000", "NVIDIA H100 80GB HBM3"
+    answers = {
+        "--query-gpu=index,uuid,name,memory.used,utilization.gpu": f"0, {gpu}, {name}, 11125, [N/A]\n",
+        "--query-compute-apps=gpu_uuid,pid,used_memory": f"{gpu}, {os.getpid()}, 2296\n{gpu}, 1, 7484\n",
+    }
+    monkeypatch.setattr(runtime, "command_output", lambda command, timeout=30: answers[command[-1]])
+    usage = Usage(tmp_path, lambda: [os.getpid()], gpus="0")
+    usage.tick()
+    expected = {"index": "0", "name": name, "memory_peak_bytes": 2296 * MIB, "mean_utilisation": None}
+    assert usage.finish()["gpus"] == [expected]
+
+
 def test_d3_a_gpu_name_with_commas_is_read_alike_by_measurement_and_inventory(tmp_path, monkeypatch):
     # One reader serves D-3's measurement and D-8's inventory (ssh_remote.gpu_use), so both keep
     # a name that holds commas whole and read the fields after it.

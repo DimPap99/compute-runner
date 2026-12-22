@@ -119,7 +119,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 ## D-8: Admission on shared machines: look at the machine, not only at our own runs (2026-12-22)
 - Question: how to avoid handing out a GPU or memory that another user is using (G2).
 - Options: A count only this runner's runs (today); B before each start, query the machine: GPUs via `nvidia-smi` (compute processes and free memory), memory via `/proc/meminfo`; C cooperative lock files per GPU (helps only between runner users).
-- Sources: Maheswaran99, printed pp. 108, 112 (PDF pp. 2, 6): the mapper controls all jobs on a dedicated suite. A shared machine breaks that assumption, so ready times and free resources must be observed. The `nvidia-smi` query fields are own knowledge, checked against its help output when built.
+- Sources: Maheswaran99, printed pp. 108, 112 (PDF pp. 2, 6): the mapper controls all jobs on a dedicated suite. A shared machine breaks that assumption, so ready times and free resources must be observed. The `nvidia-smi` query fields were own knowledge when built; they were checked against recorded help output of drivers 470 to 621 on 2026-12-23 (see "Verified after the merge").
 - Chosen (recommended): B.
   - An SSH account may restrict which GPUs it may use, with `--gpus 0,2` (default: the first `gpu_limit`).
   - A GPU is free when it runs no compute process outside this run and its free memory covers the job's estimated peak GPU memory. With no estimate, the GPU must be unused.
@@ -415,3 +415,24 @@ An independent review of the whole build (`a83f0a4..33a5cdf`) checked it against
 - **The fix.** An archive is released only when every run folder it came from still holds its files unchanged, by the check a rebuild makes (`results.derived_root`, used by `Client._rebuild` and `Retention._remakeable`). One that fails the check stays as the only copy, and the worker log counts it. `JobRecord.derived_inputs` maps each such bundle to its `job:` reference. Each candidate's files are hashed once before release; a missing or resized file fails before any hashing.
 - **Backup.** The queue as it was before the merge is at `~/.local/share/compute-runner/queue.schema6-before-0.7.sqlite3`. It holds no bundle archives.
 - Check: `test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy` (tests/test_results.py). It fails when the check is skipped (verified).
+
+## Verified after the merge (2026-12-23)
+- **D-12 with a real Claude Code session.** This was not verified in phase 5. Claude Code 2.1.356 in headless mode (`claude -p`, model Haiku 5.5) called the server, registered with `--strict-mcp-config` as the only MCP server. Built-in tools were off (`--tools ""`), no session was saved, and user settings were not loaded (`--setting-sources project`, from an empty folder). The server was `compute-runner --state-dir T/state --config-dir T/config mcp` on a new, empty queue with no accounts. Each run allowed at most 4 turns and $0.50. Four runs, all chosen by the lead:
+  1. `status` allowed: it ran and returned `schema_version` 2, and all 16 tools were listed.
+  2. `cancel` (job `nope`) with an allow rule: denied, "MCPTool requires permission.", and listed in `permission_denials`.
+  3. `cancel` (job `nope`) in `bypassPermissions`, without an allow rule: denied the same way.
+  4. `retry` (job `nope`) with an allow rule, as a control: it ran, and the agent's error came back as a tool error in its own words, "Expected one matching job for nope; found 0".
+
+  So `anthropic/requiresUserInteraction` denies the tool that carries it in a run that cannot ask, whatever the allow rules and the permission mode, while the other action tools follow the normal rules. `cancel` was tried; `move` carries the same flag and was not tried. The interactive prompt itself was not exercised. Total cost: about $0.004.
+- **D-3 and D-8, the `nvidia-smi` fields and format.** They were own knowledge before; the build machine has no GPU. A helper checked them against sources on 2026-12-23.
+  - NVIDIA's manual (docs.nvidia.com/deploy/nvidia-smi, the v620 text) names the options, `csv,noheader,nounits` and "Return code 2 - A supplied argument or flag is invalid", but does not list the query fields.
+  - The fields come from NVIDIA's own `--help-query-gpu` and `--help-query-compute-apps` text, recorded verbatim on real machines with drivers 470.256.02 to 621.24 (github.com/utkuozdemir/nvidia_gpu_exporter, `internal/captures`). That is a third-party reproduction, backed by NVIDIA's own code using the same fields (DCGM, dcgm-exporter, NVFlare).
+  - Verified:
+    - every field the code queries exists (`index`, `uuid`, `name`, `memory.total`, `memory.free`, `memory.used`, `utilization.gpu`; `gpu_uuid`, `pid`, `used_memory`);
+    - fields are separated by ", " and memory is in MiB;
+    - an unavailable value is a bracketed token such as `[N/A]` without a comma, and the code reads it as unknown;
+    - `--query-compute-apps` with no process prints nothing and exits 0, which the code reads as no processes;
+    - an unknown field exits 2, which the code reads as a failure.
+  - In MIG mode, on H100 and H200 with driver 590.48.01 run as root, a compute app's `gpu_uuid` is the parent GPU's, which the code matches. As a non-root user this is unverified: NVML returns the whole GPU's processes only to callers with "appropriate privileges".
+  - Known limitation, left as is: in the dedicated mode (Kaggle), a GPU whose `memory.used` reads `[N/A]` (seen on GB10) is recorded with 0 GPU memory instead of unknown. Admission treats both alike.
+  - Tests from the recorded output: `test_d8_gpu_use_reads_nvidia_smi_as_real_drivers_print_it`, `test_d3_a_run_on_a_gpu_in_mig_mode_is_measured_through_the_parent_gpu`. The fake `nvidia-smi` now fails like the real one on an unknown field (exit 2).

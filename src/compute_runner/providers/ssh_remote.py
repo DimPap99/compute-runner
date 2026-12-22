@@ -597,10 +597,11 @@ def gpu_use(live):
     A process that ended since nvidia-smi listed it counts until the next reading. foreign is None
     on every GPU when the processes cannot be listed: unknown. Without nvidia-smi there are no GPUs.
 
-    The query fields are not verified on a real nvidia-smi (the build machine has none). NVIDIA's
-    documentation names --query-gpu=uuid and --query-compute-apps, but not the latter's fields
-    gpu_uuid and pid. So rows that do not parse are skipped, memory that is not a number is None,
-    and a process without a readable ID counts as foreign.
+    The fields are in nvidia-smi's own --help-query-gpu and --help-query-compute-apps, drivers 470 to
+    621, as captures of real machines print them. A value nvidia-smi cannot give reads "[N/A]" or
+    another bracketed message, so memory that is not a number is None, a process without a readable
+    ID counts as foreign, and rows that do not parse are skipped. In MIG mode a process on a MIG
+    device carries its parent GPU's UUID (captures taken as root; NVIDIA does not document it).
     """
     found = {}  # By UUID, which the compute-apps query names.
     devices = nvidia_smi("gpu", ("index", "uuid", "name", "memory.total", "memory.free")) or []

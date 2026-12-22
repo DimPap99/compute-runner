@@ -55,11 +55,13 @@ FAKE_NVIDIA_SMI = """
 import sys
 from pathlib import Path
 
-# Each query is answered with the file of its name beside this script; without it, the query fails.
+# Each query is answered with the file of its name beside this script; without it, the query fails
+# as a real nvidia-smi fails on a field it does not know: this message and exit status 2.
 query = next((arg.split("=")[0] for arg in sys.argv if arg.startswith("--query-")), "--none")
 answer = Path(__file__).with_name(query.lstrip("-"))
 if not answer.is_file():
-    sys.exit(6)
+    print('Field "unknown" is not a valid field to query.')
+    sys.exit(2)
 sys.stdout.write(answer.read_text())
 """
 
@@ -175,6 +177,22 @@ def test_doctor_warns_when_nvidia_smi_does_not_list_a_gpu_runs_may_use(lab, nvid
     settings = lab.machine.settings.model_copy(update={"gpus": [0, 3]})
     lab.machine.account = lab.machine.account.model_copy(update={"ssh": settings})
     assert lab.machine.diagnose()["warning"] == "Runs may use GPUs 0, 3, but nvidia-smi does not list 3"
+
+
+def test_d8_gpu_use_reads_nvidia_smi_as_real_drivers_print_it(nvidia, idle):
+    # Rows as real nvidia-smi prints them (captures of nvidia_gpu_exporter, UUIDs masked there): an
+    # H100 in MIG mode under CUDA load (driver 590.48.01) lists the processes on its MIG devices with
+    # the parent GPU's UUID, and a GB10 (580.173.02) has no memory figures.
+    gpu = "GPU-00000000-0000-0000-0000-000000000000"
+    ours, theirs = idle(KGR_RUN_MARKER="run-1"), idle()
+    live = {"kgr-run-a1": {"resource": "gpu", "gpu": "0", "marker": "run-1"}}
+    nvidia.answer(f"0, {gpu}, NVIDIA H100 80GB HBM3, 81559, 69956\n", f"{gpu}, {ours}\n{gpu}, {theirs}\n")
+    h100 = dict(index=0, name="NVIDIA H100 80GB HBM3", memory_total=81559 * MIB, memory_free=69956 * MIB)
+    assert ssh_remote.gpu_use(live) == [{**h100, "foreign": 1}]
+    # No compute process prints nothing under noheader, with exit status 0: none, not unknown.
+    nvidia.answer(f"0, {gpu}, NVIDIA GB10, [N/A], [N/A]\n", "")
+    gb10 = dict(index=0, name="NVIDIA GB10", memory_total=None, memory_free=None, foreign=0)
+    assert ssh_remote.gpu_use(live) == [gb10]
 
 
 def test_the_helper_reads_memory_and_gpus_and_survives_unexpected_output(nvidia, idle, tmp_path, monkeypatch):
