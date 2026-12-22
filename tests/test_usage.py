@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from compute_runner import runtime
+from compute_runner.providers import ssh_remote
 from compute_runner.runtime import (
     MIB,
     NO_LIMITS,
@@ -118,6 +119,26 @@ def test_d3_gpu_memory_is_the_runs_own_on_a_shared_machine_and_the_devices_on_ka
     record = kaggle.finish()
     assert [gpu["memory_peak_bytes"] for gpu in record["gpus"]] == [30000 * MIB, 500 * MIB]
     assert record["gpus"][1]["mean_utilisation"] is None
+
+
+def test_d3_a_gpu_name_with_commas_is_read_alike_by_measurement_and_inventory(tmp_path, monkeypatch):
+    # One reader serves D-3's measurement and D-8's inventory (ssh_remote.gpu_use), so both keep
+    # a name that holds commas whole and read the fields after it.
+    name = "NVIDIA A100, SXM4, 40GB"
+    answers = {
+        "--query-gpu=index,uuid,name,memory.used,utilization.gpu": f"0, GPU-a, {name}, 3000, 50\n",
+        "--query-gpu=index,uuid,name,memory.total,memory.free": f"0, GPU-a, {name}, 40960, 1024\n",
+        "--query-compute-apps=gpu_uuid,pid": "",
+    }
+    monkeypatch.setattr(runtime, "command_output", lambda command, timeout=30: answers[command[-1]])
+    measured = Usage(tmp_path, lambda: [], dedicated=True)
+    measured.tick()
+    record = measured.finish()
+    assert record["gpus"] == [
+        {"index": "0", "name": name, "memory_peak_bytes": 3000 * MIB, "mean_utilisation": 50.0}
+    ]
+    expected = dict(index=0, name=name, memory_total=40960 * MIB, memory_free=1024 * MIB, foreign=0)
+    assert ssh_remote.gpu_use({}) == [expected]
 
 
 def test_d3_gpus_are_no_longer_sampled_once_nvidia_smi_fails(tmp_path, monkeypatch):

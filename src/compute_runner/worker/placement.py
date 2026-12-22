@@ -17,6 +17,7 @@ import math
 from collections.abc import Hashable
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from functools import partial
 from typing import NamedTuple
 
@@ -144,6 +145,15 @@ def min_min(
     return mapped
 
 
+class Copies(Enum):
+    """What a job needs to go to an account (Placement.copies): no dataset copies, since it can read
+    every dataset there; copies of some, which only aliased inputs can have; or it cannot go there."""
+
+    NOT_NEEDED = "not needed"
+    NEEDED = "needed"
+    CANNOT_GO = "cannot go"
+
+
 @dataclass(frozen=True)
 class Placed:
     """Where placement put a job: the account, when its slot should be free and the job finish, and
@@ -183,7 +193,7 @@ class Placement(Component):
         age is the dispatch cycles it has waited, counted from its creation, so it need not be written
         every cycle.
         """
-        memory = self.store.machine_memory()
+        memory = self.history.machine_memory()
         options = {
             job.id: self._options(job, capacity, estimator, memory)
             for job in pending
@@ -224,8 +234,8 @@ class Placement(Component):
                 continue
             fits = self._fits(job, estimate, discovery, memory.get(account.id))
             if fits and not capacity.admission(job, account.id, estimator):
-                copy = self.reach(job, account.id)
-                if copy is False or (copy and allowed):
+                copies = self.copies(job, account.id)
+                if copies is Copies.NOT_NEEDED or (copies is Copies.NEEDED and allowed):
                     found[account.id] = estimate
         return found
 
@@ -237,9 +247,8 @@ class Placement(Component):
         enough_memory = memory is None or peak is None or memory >= peak
         return (quota is None or quota >= estimate.high) and enough_memory
 
-    def reach(self, job: JobRecord, account: str) -> bool | None:
-        """Whether the job would need dataset copies on the account: False if it can read them all,
-        True if copies would do; None if it cannot go there.
+    def copies(self, job: JobRecord, account: str) -> Copies:
+        """Whether the job would need dataset copies on the account, or cannot go there at all.
 
         It cannot go to an account that its provider's check refuses, that rejected one of its
         launches or lost one of its runs (so it cannot bounce between full or failing accounts), or
@@ -247,10 +256,10 @@ class Placement(Component):
         that is unknown. Failover and placement both ask this.
         """
         if any(attempt.account == account and attempt.state in ENDED for attempt in job.attempts):
-            return None
+            return Copies.CANNOT_GO
         if not accepts(self.provider(account), job.spec):
-            return None
+            return Copies.CANNOT_GO
         missing = self.datasets.unreadable(job, account)
         if missing is None or not all(key.startswith("input:") for key in missing):
-            return None
-        return bool(missing)
+            return Copies.CANNOT_GO
+        return Copies.NEEDED if missing else Copies.NOT_NEEDED

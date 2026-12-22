@@ -77,7 +77,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A running job's remaining time is its estimate minus its elapsed time; once it outlives the estimate, the estimate is raised.
   - No category with 2 runs means no estimate, and placement then falls back as D-6 says. D is rejected for now: the history per user is small, and a model would hide why it estimated what it did.
 - Consequences: every estimate carries its category, sample count and interval, and responses show them (D-12). Error rates like Smith98's mean placement must tolerate large errors (D-6).
-- Check: `test_d5_the_interval_is_k_sample_deviations_around_the_mean`, `test_d5_estimate_prefers_the_narrowest_category`, `test_d5_no_history_gives_no_estimate`, `test_d5_speed_ratio_moves_an_estimate_between_accounts`, `test_d5_accounts_that_never_ran_a_common_workload_are_each_taken_as_average_speed`, `test_d5_peak_memory_is_the_recent_maximum`, `test_d5_setup_is_the_recent_mean_of_setup_phases_and_start_delays`, `test_d5_upload_counts_only_the_bundles_an_account_lacks`, `test_d5_a_previews_bundles_all_count_as_uploads_though_they_have_no_digest`, `test_d5_the_preparer_records_how_long_each_bundle_took_to_upload`, `test_d5_a_job_not_yet_running_has_its_setup_and_run_ahead`, `test_d5_a_running_jobs_remaining_time_is_raised_once_it_outlives_its_estimate`, `test_d5_a_schema_6_queue_opens_as_7_with_upload_times_and_start_delays` (all in `tests/test_estimates.py`).
+- Check: `test_d5_the_interval_is_k_sample_deviations_around_the_mean`, `test_d5_estimate_prefers_the_narrowest_category`, `test_d5_no_history_gives_no_estimate`, `test_d5_speed_ratio_moves_an_estimate_between_accounts`, `test_d5_each_group_of_accounts_without_a_common_workload_is_taken_as_average_speed`, `test_d5_peak_memory_is_the_recent_maximum`, `test_d5_setup_is_the_recent_mean_of_setup_phases_and_start_delays`, `test_d5_upload_counts_only_the_bundles_an_account_lacks`, `test_d5_a_previews_bundles_all_count_as_uploads_though_they_have_no_digest`, `test_d5_the_preparer_records_how_long_each_bundle_took_to_upload`, `test_d5_a_job_not_yet_running_has_its_setup_and_run_ahead`, `test_d5_a_running_jobs_remaining_time_is_raised_once_it_outlives_its_estimate`, `test_d5_a_schema_6_queue_opens_as_7_with_upload_times_and_start_delays` (all in `tests/test_estimates.py`).
 
 ## D-6: Placement: batch-mode Min-min with aging at every dispatch cycle, for jobs not pinned to an account (2026-12-22)
 - Question: how the worker chooses where pending jobs run, to minimise waiting.
@@ -106,7 +106,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 - Why not D: the paper's lead for Sufferage is small and was measured with estimate errors far below the 41–65% that history gives. Min-min maps shortest completions first, which also serves results that are read as they arrive, a quantity the paper never measured (own reasoning). The strategy is one function, so Sufferage can be added behind it after a replay on the owner's history shows it helps. That replay is an experiment and will come with its parameters first.
 - Why not B: jobs arrive in bursts (batches of a sweep), where the paper finds batch mode better.
 - Consequences: the paper assumes remapping is free. Here a job that has started preparing (uploading) is no longer remapped, as today.
-- Check: `test_d6_min_min_gives_short_jobs_their_fastest_slot_first`, `test_d6_aging_lets_a_long_waiting_job_go_before_a_shorter_one`, `test_d6_aging_weighs_the_time_until_completion_not_the_clock`, `test_d6_a_job_waits_for_a_busy_slot_only_when_it_would_finish_sooner_there`, `test_d6_aging_starts_a_job_remapped_many_times`, `test_d6_pinned_jobs_are_never_placed`, `test_d6_naming_an_account_pins_a_job_and_its_reruns`, `test_d6_jobs_without_estimates_take_the_earliest_free_slot`, `test_d6_placement_keeps_a_job_off_an_account_short_of_memory_or_gpu_time`, `test_d6_machine_memory_is_the_most_any_run_on_the_account_could_use`, `test_d6_estimate_placement_moves_a_job_to_the_account_its_history_says_is_faster` (in `tests/test_placement.py`, the machine-memory one in `tests/test_estimates.py`).
+- Check: `test_d6_min_min_gives_short_jobs_their_fastest_slot_first`, `test_d6_aging_lets_a_long_waiting_job_go_before_a_shorter_one`, `test_d6_aging_weighs_the_time_until_completion_not_the_clock`, `test_d6_a_job_waits_for_a_busy_slot_only_when_it_would_finish_sooner_there`, `test_d6_aging_starts_a_job_remapped_many_times`, `test_d6_pinned_jobs_are_never_placed`, `test_d6_naming_an_account_pins_a_job_and_its_reruns`, `test_d6_jobs_without_estimates_take_the_earliest_free_slot`, `test_d6_placement_keeps_a_job_off_an_account_short_of_memory_or_gpu_time`, `test_d6_machine_memory_is_the_most_any_run_on_the_account_could_use`, `test_d6_estimate_placement_moves_a_job_to_the_account_its_history_says_is_faster` (in `tests/test_placement.py`), `test_d6_machine_memory_is_the_most_any_run_on_the_account_could_use`, `test_d6_machine_memory_is_that_of_the_machine_the_account_reaches_now` (in `tests/test_estimates.py`).
 
 ## D-7: Estimates visible to people and agents (2026-12-22)
 - Question: how estimates and placement reasons surface.
@@ -114,7 +114,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
 - Sources: Berryman, PDF p. 391: outputs should let the model anticipate what it gets, without "just-in-case-it's-helpful" content.
 - Chosen (recommended): C. Job summaries gain a compact `estimate` (expected finish, or expected start for waiting jobs, with sample count). `agent estimate WORKLOAD|JOB_ID` returns per eligible account: run, setup, upload, expected start and finish, interval, category and sample count. `submit --dry-run` includes the same.
 - Consequences: D-12 exposes `estimate` as a read-only tool.
-- Check: `test_d7_estimate_lists_every_eligible_account_with_its_category`, `test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates`, `test_d7_summaries_show_the_expected_run_and_a_launched_jobs_finish`.
+- Check: `test_d7_estimate_lists_every_eligible_account_with_its_category`, `test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates`, `test_d7_summaries_show_the_expected_run_and_a_launched_jobs_finish`, `test_d7_a_dry_run_scans_each_workload_once`.
 
 ## D-8: Admission on shared machines: look at the machine, not only at our own runs (2026-12-22)
 - Question: how to avoid handing out a GPU or memory that another user is using (G2).
@@ -126,7 +126,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - A job waits, with a reason, while the machine's available memory is below 1.2 times its estimated peak.
   - This is best effort: another user can start between the check and the start. `docs/ssh.md` says so.
 - Consequences: discovery records each machine's free memory and GPU use. `agent machines` shows them (D-12).
-- Check: `test_d8_a_gpu_busy_with_another_users_process_is_not_handed_out`, `test_d8_a_job_waits_while_free_memory_is_below_its_peak` (tests/test_admission.py, with the other `test_d8_*` tests there: reservation since the reading, failover, placement, GPU memory, unreadable GPU processes).
+- Check: `test_d8_a_gpu_busy_with_another_users_process_is_not_handed_out`, `test_d8_a_job_waits_while_free_memory_is_below_the_margin_times_its_peak` (tests/test_admission.py, with the other `test_d8_*` tests there: reservation since the reading, failover, placement, GPU memory, unreadable GPU processes, and `test_d8_a_dispatch_cycle_reads_the_active_jobs_once_however_many_jobs_it_admits`).
 
 ## D-9: Per-job limits through the same systemd scope, off unless set (2026-12-22)
 - Question: whether and how to cap a job's memory and CPU (G4).
@@ -181,7 +181,7 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - Status gets slimmer: parameters shared across an experiment's jobs once per experiment, the redundant `outputs_ready` dropped, and the batch ID once per response. In the audit, parameters are 44% of a 100-job status response.
   - `SKILL.md` and `docs/agent.md` describe both doors.
 - Consequences: CLI responses change shape (`schema_version` 2 for status), and the skill moves with them.
-- Check: `test_d12_mcp_lists_the_agent_tools_with_their_annotations`, `test_d12_mcp_exposes_no_account_or_credential_operation` (tests/test_mcp.py, with the other `test_d12_*` tests there; they skip without the `mcp` extra), `test_d12_status_lists_shared_params_once_per_experiment` (tests/test_agent.py).
+- Check: `test_d12_mcp_lists_the_agent_tools_with_their_annotations`, `test_d12_mcp_exposes_no_account_or_credential_operation` (tests/test_mcp.py, with the other `test_d12_*` tests there; they skip without the `mcp` extra), `test_d12_the_mcp_workload_takes_the_options_of_the_submit_commands`, `test_d12_the_mcp_workload_passes_params_and_inputs_as_mappings` (tests/test_cli_commands.py; they run without the extra), `test_d12_status_lists_shared_params_once_per_experiment` (tests/test_agent.py).
 
 ## D-13: Local storage and speed findings of the audit (2026-12-22)
 - Question: which of the audit's local findings to fix, and how.
@@ -210,10 +210,10 @@ Inputs to the session: the existing SSH provider (`providers/ssh.py`, `providers
   - Fix `SKILL.md:117`.
 - Consequences: none on the interface.
 - Check: tests in `tests/`:
-  - bundles: `test_d13_an_unchanged_project_is_not_screened_or_zipped_again`, `test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt`, `test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused`, `test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry`;
+  - bundles: `test_d13_an_unchanged_project_is_not_screened_or_zipped_again`, `test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt`, `test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused`, `test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry`, `test_d13_a_job_input_bundle_is_released_only_while_every_job_takes_it_as_a_job_input`;
   - secret screen: `test_d13_the_combined_screen_detects_what_each_pattern_detects`, `test_d13_each_kind_matches_where_its_original_pattern_did`;
   - cleanup and Kaggle: `test_d13_cleanup_counts_a_hard_linked_archive_once`, `test_d13_the_dataset_link_is_removed_once_kaggle_accepts_it`, `test_d13_kaggle_bundle_readiness_is_checked_once_per_account`, `test_d13_a_kaggle_attempt_folder_holds_only_what_the_push_reads`;
-  - worker, logs and store: `test_d13_an_idle_worker_cycle_writes_only_its_heartbeat`, `test_d13_a_cached_log_is_dropped_once_run_log_is_downloaded`, `test_d13_a_live_log_snapshot_is_reused_within_poll_seconds`, `test_d13_a_store_call_inside_another_joins_its_transaction`;
+  - worker, logs and store: `test_d13_an_idle_worker_cycle_writes_only_its_heartbeat`, `test_d13_a_cached_log_is_dropped_once_run_log_is_downloaded`, `test_d13_a_live_log_snapshot_is_reused_within_poll_seconds`, `test_d13_a_store_call_inside_another_joins_its_transaction`, `test_d13_an_error_inside_a_nested_store_call_undoes_only_its_own_changes`, `test_d13_a_write_inside_a_read_transaction_is_refused`, `test_d13_an_atomic_write_syncs_its_folder_after_the_rename`;
   - locks: `test_d13_concurrent_account_adds_keep_both_accounts`.
 
 ## D-14: Real SSH in the routine tests, through throwaway OpenSSH containers (2026-12-22)
@@ -366,3 +366,40 @@ Facts checked on the build machine (Ubuntu, systemd 259, cgroup v2, the owner's 
 - **D-14, coverage.** A job and its outputs (measured from /proc), the jump host, an upload cut off and resumed over a real SFTP server, two runs sharing one environment, and a run whose supervisor is killed (lost). The containers run no systemd user manager, so D-3 and D-9 scopes stay covered only by the local tests.
 - **D-14, the opt-in test.** The `KGR_TEST_SSH` test is replaced by the fixture. The marker `real_ssh` selects or leaves out the new tests.
 - **The first run is a check that takes minutes.** It pulls the base image and installs packages over the network, so its parameters go to the owner before it runs.
+
+## Changes made after the review of phases 1–6 (2026-12-22)
+An independent review of the whole build (`a83f0a4..33a5cdf`) checked it against the owner's coding style and the entries above. It found nothing important, 9 moderate findings (R-1 to R-9) and 6 nits (R-10 to R-15). All were fixed, apart from the two noted at the end. No decision above changed.
+- **Speed (R-1).** A dispatch pass reads the queue's active jobs once: its `Cycle` holds one `Capacity`, as it holds one `Estimator`. Each run the pass launches is added to it (`Capacity.track`), so D-8 admission still counts runs started since the machine's reading. Before, every admission check read every active job again, also for Kaggle-only queues.
+- **Store transactions (R-2, D-13).** `Store.transaction(write=)` owns every transaction: the outer block begins it (IMMEDIATE to write), and a nested block joins through a savepoint. Before, a nested write call would have failed, although the docstring said it joins. A write inside a read transaction is refused, because SQLite's upgrade of a read can fail in WAL mode (own knowledge). `Store.connection()` is the plain connection in autocommit mode.
+- **One implementation per concept (R-3, R-5, R-6).**
+  - The remote side's readers of nvidia-smi, `/proc/PID/stat`, a process's environment, `/proc/meminfo` and the process list are in `runtime.py` once, used by the D-3 sampler and the D-8 inventory alike. One behaviour changed: a GPU whose name holds commas was dropped from D-3 measurement and is now measured.
+  - `JobRecord.bundles()` names the bundles a job uses, for uploads, cleanup and estimates.
+  - `views.EstimateView` estimates a workload for the CLI dry run and the agent alike, and `agent submit --dry-run` scans each project once.
+- **Behaviour on the class that owns the data (R-4, R-15).** A GPU's use is a `GpuUse` (free, busy, most free first); the memory and GPU-memory checks of D-8 are methods of `Discovery`. `JobRecord.lost_attempts` counts D-10's lost attempts.
+- **Compact classes (R-7).**
+  - `UsageHistory` (`history.py`) owns the usage, machines and uploads tables that were in `Store`. Their schema stays in `Store`'s one migration.
+  - `SshConnection` holds the logins, jump-host tunnel, host-key trust, commands and SFTP that were in `SshProvider`.
+  - The available memory placement uses (D-6) now comes from the machine the account reaches now, the newest CPU model, as the profiles already did. Before, a smaller replacement machine kept its predecessor's memory.
+- **Tests (R-8, R-9).**
+  - Shared helpers live in `tests/conftest.py` (`record_run`, `workload_job`, `Machine`) and `tests/fake_ssh.py` (the SSH fakes, beside `tests/real_ssh.py`); no test module imports another.
+  - Tests that proved less than their names were strengthened: the schema-4 migration, the archive digest, the preview's source, the dry run's figures, the upper estimate against quota, preference among free slots, more runs than the recent limit, the 1.2 margin to the byte, and failures to measure in every part of the sampler.
+  - Tests were added for nested store calls, D-13's folder fsync and the release of `job:` input bundles.
+  - Two tests were renamed to say what they test: `test_d5_each_group_of_accounts_…` and `test_d8_…_below_the_margin_times_its_peak`.
+  - D-1's check was false: `docs/ssh.md` now has "Kinds of machines", which also gives D-2's advice of a separate login on shared servers.
+- **Nits (R-10 to R-15).**
+  - Names in the uploaded helper have one meaning each. Its environment command is `prepare_environment`; only the supervisor calls it, with its own copy.
+  - `Placement.copies` returns a `Copies` value instead of `False`, `True` or `None`.
+  - `Provider.submit` returns nothing.
+  - The MCP workload passes `inputs` as a mapping, like `params`, and a test keeps its options equal to the submit commands'.
+  - A pruned helper is recognised by an exit status of the command line (`HELPER_GONE_EXIT`, after `test -f`), not by Python's error text. A helper pruned in the instant between that check and Python opening it now gives a definitive error instead of a passing one.
+  - The sampler period and the nvidia-smi timeout are named constants.
+- **Docs.**
+  - The "free slot" texts say what `free()` counts, and that memory admission or placement can still hold a job back.
+  - SKILL.md states what differs between the tools and the commands.
+  - The benchmark scripts behind `docs/measurements.md` are in `tools/measure/`, with their paths as arguments.
+  - The package version is 0.7.0, since 0.6.0 cannot open a schema-7 queue.
+  - `requirements.lock` lists the `mcp` extra's packages, at the versions the test run used. This settles the open point in phase 5.
+- **Left as they are.**
+  - `agent estimate WORKLOAD|JOB_ID` keeps its one argument, as D-7 decided.
+  - Settings that exist for tests (`usage_intervals`, the environment's build steps) follow the existing `stop_grace_seconds` pattern.
+  - The phase notes above keep the names of their time (`Placement.reach`, the `Store` readers).

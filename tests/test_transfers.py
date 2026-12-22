@@ -16,23 +16,21 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import fake_ssh
 import paramiko
 import pytest
-import test_account_export
-import test_ssh
-from test_account_export import PASSPHRASE, TWICE, known_key, run, trust
-from test_ssh import LocalSftp, LocalSsh, ssh_account
+from fake_ssh import PASSPHRASE, TWICE, LocalSftp, LocalSsh, known_key, run, ssh_account, trust
 from typer.testing import CliRunner
 
 from compute_runner import Client, JobSpec
 from compute_runner.bundle import bundle_payload, snapshot_bundle
 from compute_runner.cli import app
 from compute_runner.providers import RemoteError, ssh, ssh_remote
-from compute_runner.providers.ssh import CHUNK, SshProvider, known_hosts_path
+from compute_runner.providers.ssh import CHUNK, SshConnection, known_hosts_path
 from compute_runner.results import OutputSink
 
 # Their fixtures, found by pytest under these names.
-lab, computer = test_ssh.lab, test_account_export.computer
+lab, computer = fake_ssh.lab, fake_ssh.computer
 
 # Incompressible data of a few upload chunks, so an upload cut after the first chunk leaves a part.
 PAYLOAD_BYTES = 3 * CHUNK
@@ -80,7 +78,7 @@ class CountingSftp(LocalSftp):
 
 
 def with_sftp(machine, sftp):
-    machine._sftp = lambda: sftp
+    machine.connection._sftp = lambda: sftp
     return sftp
 
 
@@ -341,11 +339,10 @@ def test_d11_old_helper_versions_go_unless_a_process_runs_them(lab):
         process.kill()
         process.wait()
     # Another runner, whose version was pruned meanwhile, uploads it again after one passing failure.
-    other = LocalSsh(lab.machine.account, lab.client.config.state_dir)
-    other.home = lab.machine.home
+    other = LocalSsh(lab.machine.account, lab.client.config.state_dir, lab.machine.home)
     other.info()
     Path(other._helper_path()).unlink()
-    with pytest.raises(RemoteError, match="can't open file") as pruned:
+    with pytest.raises(RemoteError, match="the helper .* is gone") as pruned:
         other.info()
     assert not pruned.value.definitive
     assert other.info()["python"]
@@ -496,11 +493,11 @@ def hosts(monkeypatch, tmp_path):
 
 
 def jumping(tmp_path, monkeypatch):
-    """An SSH account behind the jump host, with its settings beside tmp_path."""
+    """The connection to an SSH account's machine behind the jump host, with its settings beside tmp_path."""
     monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     account = ssh_account()
     settings = account.ssh.model_copy(update={"jump": "hop@jump.example:2222"})
-    return SshProvider(account.model_copy(update={"ssh": settings}), tmp_path / "state")
+    return SshConnection(account.model_copy(update={"ssh": settings}))
 
 
 def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_channel(
@@ -508,7 +505,7 @@ def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_chan
 ):
     machine = jumping(tmp_path, monkeypatch)
     with pytest.raises(RemoteError, match=r"\[jump.example\]:2222 is not a known host"):
-        machine._ssh()
+        machine.client()
     found = machine.trust_host()
     keys = hosts.keys
     assert found == {"jump_host_key": keys[JUMP[0]].fingerprint, "host_key": keys[MACHINE[0]].fingerprint}
@@ -516,18 +513,18 @@ def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_chan
     assert hosts.logins == [("hop", *JUMP, None)] and hosts.channels == [(JUMP[0], "direct-tcpip", MACHINE)]
     assert set(paramiko.HostKeys(str(known_hosts_path())).keys()) == {"[jump.example]:2222", "lab.example"}
 
-    machine._ssh()
+    machine.client()
     assert hosts.logins[1:] == [("hop", *JUMP, None), ("me", *MACHINE, MACHINE[0])]
     jump, behind = hosts.clients[-2:]
     # Either connection dropping makes both again.
     jump.transport.active = False
-    machine._ssh()
-    assert jump.closed and behind.closed and len(hosts.logins) == 5
+    machine.client()
+    assert jump.closed and behind.closed and len(hosts.logins) == 5 and machine.logins == 2
 
     # A changed machine key is refused behind the jump host too, and the jump login is closed.
     keys[MACHINE[0]] = paramiko.ECDSAKey.generate()
     with pytest.raises(RemoteError, match="host key of lab.example does not match"):
-        jumping(tmp_path, monkeypatch)._ssh()
+        jumping(tmp_path, monkeypatch).client()
     assert hosts.clients[-2].closed
 
 

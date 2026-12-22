@@ -9,35 +9,38 @@ import os
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import fake_ssh
 import pytest
-import test_ssh
-from test_ssh import settle, ssh_account
+from fake_ssh import settle, ssh_account
 from typer.testing import CliRunner
 
 from compute_runner import Account, Client, Config, JobSpec
 from compute_runner.cli import app
 from compute_runner.estimates import MIN_RUNS
-from compute_runner.models import Attempt, JobRecord, SshSettings
+from compute_runner.models import ACTIVE, SshSettings
 from compute_runner.providers import ssh_remote
+from compute_runner.providers.base import GpuUse
 from compute_runner.runtime import MIB
 from compute_runner.worker import Capacity, Discovery
+from compute_runner.worker.capacity import MEMORY_MARGIN
 from compute_runner.worker.placement import Slots
 
-from conftest import FakeProvider, make_config
+from conftest import Machine, make_config, record_run
 
 # The SSH tests' machine; bound here rather than imported, so tests can take it as an argument.
-lab = test_ssh.lab
+lab = fake_ssh.lab
 
 HOME, OTHER = "kaggle:tester", "kaggle:other"
 GIB = 2**30
 # A job's estimated peak memory, and a GPU job's peak GPU memory: any sizes; whole GiB keep reasons exact.
 PEAK, GPU_PEAK = 4 * GIB, 2 * GIB
-# Available memory as multiples of PEAK: below the 1.2 margin (D-8), and above it.
-BELOW, ABOVE = 1.1, 1.3
+# Available memory in bytes: at MEMORY_MARGIN (1.2, D-8) times PEAK, the least that admits a job, and
+# a byte below it.
+AT = math.ceil(MEMORY_MARGIN * PEAK)
+BELOW = AT - 1
 # The workload phase of each earlier run, in seconds: any length.
 RUN_SECONDS = 60.0
 # Total memory of each fake GPU, in bytes; only free memory matters to admission.
@@ -106,40 +109,10 @@ def idle():
 
 
 def gpu(index, *, free=GPU_TOTAL, foreign=0, ours=False) -> dict:
-    """One GPU as Inventory.gpus lists it."""
+    """One GPU as the SSH helper's JSON lists it (see GpuUse)."""
     return dict(
         index=index, name="Fake GPU", memory_total=GPU_TOTAL, memory_free=free, foreign=foreign, ours=ours
     )
-
-
-class Machine(FakeProvider):
-    """A fake account whose discovery also reads its machine: available memory and GPUs (D-8)."""
-
-    def __init__(self, state_dir, user="tester"):
-        super().__init__(state_dir, user)
-        self.memory_available = None
-        self.gpus = []
-
-    def inventory(self):
-        return self._inventory(self.active_runs(), memory_available=self.memory_available, gpus=self.gpus)
-
-
-def ran(store, account, peak, *, gpu_peak=None):
-    """Record a succeeded run of train that peaked at peak bytes of memory (a GPU run, with gpu_peak
-    bytes of GPU memory, when given), as the worker does when its outputs arrive."""
-    finished = JobRecord(
-        id=uuid.uuid4().hex,
-        spec=JobSpec(source=Path("/work/train.py"), name="train", gpu=gpu_peak is not None),
-        snapshot={"source": {"digest": "earlier", "bytes": 1}, "inputs": {}, "single_file": True},
-        account=account,
-        result_dir=Path("/results"),
-        state="succeeded",
-        attempts=[Attempt(number=1, account=account, ref="run")],
-    )
-    usage = {"final": True, "phases": {"workload": RUN_SECONDS}, "memory_peak_bytes": peak}
-    if gpu_peak is not None:
-        usage["gpus"] = [{"index": 0, "memory_peak_bytes": gpu_peak}]
-    store.record_usage(finished, 1, usage)
 
 
 @pytest.fixture
@@ -151,7 +124,7 @@ def shared(tmp_path, monkeypatch):
     home, other = Machine(config.state_dir), Machine(config.state_dir, "other")
     client = Client(config=config, providers={HOME: home, OTHER: other})
     for _ in range(MIN_RUNS):
-        ran(client.store, HOME, PEAK)
+        record_run(client.history, HOME, RUN_SECONDS, memory=PEAK)
     script = tmp_path / "train.py"
     script.write_text("print('training')\n")
     return SimpleNamespace(client=client, home=home, other=other, spec=JobSpec(source=script, name="train"))
@@ -188,10 +161,7 @@ def test_d8_gpus_whose_processes_cannot_be_listed_are_handed_out_as_before(lab, 
     found = Discovery()
     found.record(lab.machine.inventory(), time.time())
     assert found.memory_available > 0 and found.devices == ["Fake GPU", "Fake GPU"]
-    assert [(gpu["index"], gpu["foreign"], gpu["ours"]) for gpu in found.gpus] == [
-        (0, None, False),
-        (1, None, False),
-    ]
+    assert [(gpu.index, gpu.foreign, gpu.ours) for gpu in found.gpus] == [(0, None, False), (1, None, False)]
     assert Capacity(lab.client.config, {"ssh:lab": found}, []).free("ssh:lab", "gpu") == 2
     assert lab.machine._free_gpu() == "0"  # The one with the most free memory.
     assert lab.machine.diagnose()["warning"] == (
@@ -228,7 +198,7 @@ def test_the_helper_reads_memory_and_gpus_and_survives_unexpected_output(nvidia,
     monkeypatch.setenv("PATH", str(tmp_path))  # No nvidia-smi at all.
     assert ssh_remote.gpu_use(live) == []
     assert ssh_remote._memory_available() > 0
-    monkeypatch.setattr(ssh_remote, "_read", lambda path: "MemTotal: 1 kB\nMemAvailable: lots\n")
+    monkeypatch.setattr("compute_runner.runtime._read", lambda path: "MemTotal: 1 kB\nMemAvailable: lots\n")
     assert ssh_remote._memory_available() is None
 
 
@@ -240,7 +210,8 @@ def test_d8_gpus_that_other_processes_use_are_taken_slots(tmp_path):
     now = time.time()
 
     def capacity(account, *gpus):
-        return Capacity(config, {account: Discovery(checked_at=now, gpus=list(gpus))}, [])
+        found = Discovery(checked_at=now, gpus=[GpuUse.from_json(item) for item in gpus])
+        return Capacity(config, {account: found}, [])
 
     busy = capacity("ssh:lab", gpu(0, foreign=1), gpu(1))
     assert busy.free("ssh:lab", "gpu") == 1 and busy.obstacle("ssh:lab", "gpu") is None
@@ -258,17 +229,17 @@ def test_d8_gpus_that_other_processes_use_are_taken_slots(tmp_path):
 # Memory -------------------------------------------------------------------------------------------
 
 
-def test_d8_a_job_waits_while_free_memory_is_below_its_peak(shared):
-    shared.home.memory_available = int(BELOW * PEAK)
+def test_d8_a_job_waits_while_free_memory_is_below_the_margin_times_its_peak(shared):
+    shared.home.memory_available = BELOW
     job = shared.client.submit(shared.spec)
     shared.client.worker().tick()
     waiting = shared.client.get(job.id)
     assert waiting.state == "queued" and not shared.home.pushes
     assert waiting.wait_reason == (
-        f"Waiting for memory on {HOME}: 4.4 GiB available, below 1.2 times the job's estimated peak "
+        f"Waiting for memory on {HOME}: 4.8 GiB available, below 1.2 times the job's estimated peak "
         "of 4.0 GiB"
     )
-    shared.home.memory_available = int(ABOVE * PEAK)
+    shared.home.memory_available = AT
     shared.client.worker().tick()
     assert shared.client.get(job.id).state == "remote_queued" and len(shared.home.pushes) == 1
 
@@ -290,22 +261,41 @@ def test_d8_runs_started_since_the_reading_reserve_their_peaks_and_hold_later_jo
 
 def test_d8_failover_moves_a_job_only_to_an_account_whose_memory_admits_it(shared):
     shared.client.config.failover = "auto"
-    shared.home.memory_available = shared.other.memory_available = int(BELOW * PEAK)
+    shared.home.memory_available = shared.other.memory_available = BELOW
     job = shared.client.submit(shared.spec)
     shared.client.worker().tick()
     held = shared.client.get(job.id)
     assert held.account == HOME and held.state == "queued" and held.suggested_account is None
     assert not shared.home.pushes and not shared.other.pushes
-    shared.other.memory_available = int(ABOVE * PEAK)
+    shared.other.memory_available = AT
     shared.client.worker().tick()
     moved = shared.client.get(job.id)
     assert moved.account == OTHER and moved.state == "remote_queued" and len(shared.other.pushes) == 1
 
 
+def test_d8_a_dispatch_cycle_reads_the_active_jobs_once_however_many_jobs_it_admits(shared, monkeypatch):
+    # Home's memory holds every job; other's admits each, so each held job asks admission there too.
+    shared.client.config.failover = "ask"
+    shared.home.memory_available, shared.other.memory_available = BELOW, AT
+    jobs = [shared.client.submit(shared.spec).id for _ in range(3)]
+    store, reads = shared.client.store, []
+    listed = store.list
+
+    def counted(states=None, **selection):
+        if states == ACTIVE:
+            reads.append(states)
+        return listed(states, **selection)
+
+    monkeypatch.setattr(store, "list", counted)
+    shared.client.worker().dispatcher.dispatch(listed({"queued"}))
+    assert [shared.client.get(job).suggested_account for job in jobs] == [OTHER] * 3
+    assert len(reads) == 1
+
+
 def test_d8_placement_keeps_a_job_off_a_machine_short_of_free_memory(shared):
     # Both accounts estimate the job alike, so without the memory check it would stay on home.
     shared.client.config.placement = "estimate"
-    shared.home.memory_available = int(BELOW * PEAK)
+    shared.home.memory_available = BELOW
     job = shared.client.submit(shared.spec)
     shared.client.worker().tick()
     placed = shared.client.get(job.id)
@@ -314,7 +304,7 @@ def test_d8_placement_keeps_a_job_off_a_machine_short_of_free_memory(shared):
 
 def test_d8_a_gpu_job_waits_for_a_free_gpu_with_its_peak_free(shared):
     for _ in range(MIN_RUNS):
-        ran(shared.client.store, HOME, PEAK, gpu_peak=GPU_PEAK)
+        record_run(shared.client.history, HOME, RUN_SECONDS, memory=PEAK, gpu_memory=GPU_PEAK, gpu=True)
     shared.client.config.accounts[0].gpu_limit = 2
     shared.home.gpus = [gpu(0, free=2 * GPU_PEAK), gpu(1, free=GPU_PEAK // 2)]  # Room on GPU 0 only.
     spec = shared.spec.model_copy(update={"gpu": True})

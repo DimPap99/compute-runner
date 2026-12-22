@@ -65,12 +65,13 @@ def parse_params(items) -> dict:
 
 
 def parse_inputs(items) -> dict:
-    """ALIAS=VALUE options: a local path (relative to the current folder) or a reference."""
+    """ALIAS=VALUE options, or a mapping of aliases to values, as the MCP tools take them (JSON). A
+    value is a local path (relative to the current folder) or a reference."""
+    pairs = items.items() if isinstance(items, dict) else [item.partition("=")[::2] for item in items or []]
     result = {}
-    for item in items or []:
-        alias, separator, value = item.partition("=")
-        if not separator or not alias or not value:
-            raise ValueError(f"--input takes ALIAS=PATH or ALIAS=REFERENCE, not {item}")
+    for alias, value in pairs:
+        if not alias or not value:  # An option without "=" has no value.
+            raise ValueError(f"--input takes ALIAS=PATH or ALIAS=REFERENCE, not {alias}={value}")
         result[alias] = Path(value) if input_reference(value) else Path(value).expanduser().absolute()
     return result
 

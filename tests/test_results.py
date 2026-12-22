@@ -107,17 +107,17 @@ def test_a_batch_that_fails_to_commit_leaves_no_run_folders(setup, tmp_path, mon
     monkeypatch.undo()
 
     # A failure of the commit itself, after every statement ran, also removes them.
-    connection = client.store.connection
+    transaction = client.store.transaction
 
     @contextmanager
-    def failing_commit():
-        with connection() as db:
+    def failing_commit(**options):
+        with transaction(**options) as db:
             yield db
             raise sqlite3.OperationalError("disk I/O error")
 
-    # Only add_batch opens a connection once the request-key lookup is out of the way.
+    # Only add_batch opens a transaction once the request-key lookup is out of the way.
     monkeypatch.setattr(client.store, "request", lambda *args: None)
-    monkeypatch.setattr(client.store, "connection", failing_commit)
+    monkeypatch.setattr(client.store, "transaction", failing_commit)
     with pytest.raises(sqlite3.OperationalError):
         client.submit(spec)
     assert [p.name for p in (tmp_path / "results/workload").iterdir()] == [".lock"]
@@ -385,3 +385,31 @@ def test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry(setu
     (outputs_dir(job) / "checkpoints/checkpoint-step-000000000010.pt").write_text("other weights")
     with pytest.raises(ValueError, match="whose files changed since"):
         client.retry(resumed.id)
+
+
+def test_d13_a_job_input_bundle_is_released_only_while_every_job_takes_it_as_a_job_input(setup):
+    client, backend, spec = setup
+    backend.output_files = {"outputs/features/a.npy": "A"}
+    prep = client.submit(spec.model_copy(update={"name": "prep"}))
+    client.worker().tick()
+    finish(client, backend)
+    inputs = {"features": Path(f"job:{prep.id}/features")}
+    train = client.submit(spec.model_copy(update={"name": "train", "inputs": inputs}))
+    # The same files as a plain local input, from which nothing could make the bundle again.
+    local = {"features": outputs_dir(client.get(prep.id)) / "features"}
+    copy = client.submit(spec.model_copy(update={"name": "copy", "inputs": local}))
+    digest = train.snapshot["inputs"]["features"]["digest"]
+    assert copy.snapshot["inputs"]["features"]["digest"] == digest
+    client.worker().tick()
+    finish(client, backend)
+    assert all(client.get(job.id).collected for job in (train, copy))
+    payload = bundle_payload(client.config.state_dir, digest)
+    yesterday = time.time() - 2 * 86400
+    os.utime(payload, (yesterday, yesterday))
+    retention = client.worker().retention
+    assert retention.release_rebuildable(time.time()) == 0 and payload.is_file()
+    # Once every job left uses it as a job: input, it goes, and a retry makes it again.
+    client.store.forget([copy.id])
+    assert retention.release_rebuildable(time.time()) > 0 and not payload.exists()
+    client.retry(train.id)
+    assert payload.is_file() and saved_files(client, train.snapshot["inputs"]["features"]) == ["a.npy"]

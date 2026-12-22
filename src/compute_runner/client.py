@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapshot_bundle
+from .history import UsageHistory
 from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
 from .results import experiment_dir, outputs_dir, verified_checkpoint
@@ -41,6 +42,7 @@ class Client:
         if state_dir is not None:
             self.config.state_dir = Path(state_dir).expanduser().resolve()
         self.store = Store(self.config.state_dir)
+        self.history = UsageHistory(self.store)
         self._providers: dict[str, Provider] = dict(providers or {})
 
     def provider(self, account: str | None = None) -> Provider:

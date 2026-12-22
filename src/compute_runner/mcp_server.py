@@ -68,6 +68,9 @@ RequestKey = Annotated[
     ),
 ]
 
+# The Workload fields whose option of the submit commands (cli/options.WORKLOAD) has another name.
+OPTION_NAMES = {"timeout_seconds": "timeout", "args": "arg", "params": "param", "inputs": "input"}
+
 
 class Workload(BaseModel):
     """What to run: a script, a notebook, a project folder or a workload YAML, with overrides that
@@ -103,15 +106,9 @@ class Workload(BaseModel):
 
     def specs(self) -> list[JobSpec]:
         """The jobs, built by the code that builds the CLI's (workloads.workload_specs)."""
-        overrides = self.model_dump(exclude={"path", "timeout_seconds", "args", "params", "inputs"})
-        inputs = [f"{alias}={value}" for alias, value in (self.inputs or {}).items()]
+        options = self.model_dump(exclude={"path"})
         return workload_specs(
-            Path(self.path),
-            timeout=self.timeout_seconds,
-            arg=self.args,
-            param=self.params,
-            input=inputs,
-            **overrides,
+            Path(self.path), **{OPTION_NAMES.get(name, name): value for name, value in options.items()}
         )
 
 

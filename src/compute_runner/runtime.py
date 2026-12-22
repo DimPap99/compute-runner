@@ -32,9 +32,13 @@ PHASES_FILE = USAGE_FOLDER + "/phases"
 # settings may shorten them (tests do). Its series is halved whenever it passes SERIES_POINTS.
 INTERVALS = {"process": 5, "gpu": 15, "save": 30}
 SERIES_POINTS = 720
+# How often a run that measures itself (on Kaggle, without a supervisor) ticks its Usage, in seconds.
+SELF_TICK_SECONDS = 1
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 NO_LIMITS = {"memory_bytes": None, "cores": None, "enforced": False}
 NVIDIA_SMI = ["nvidia-smi", "--format=csv,noheader,nounits"]
+# How long one nvidia-smi query may take, in seconds; a query that takes longer counts as failed.
+NVIDIA_SMI_SECONDS = 10
 MIB = 1024 * 1024
 
 
@@ -159,13 +163,74 @@ def _number(text):
         return None
 
 
+def nvidia_smi(query, fields):
+    """The rows nvidia-smi gives for --query-QUERY=FIELDS (query: gpu or compute-apps), each a list of
+    the fields' texts; None when nvidia-smi cannot run, fails or takes too long.
+
+    A GPU's name may hold commas (own knowledge), and nvidia-smi does not quote it, so a row with more
+    fields than asked has its name put back together. Other rows of another width are skipped.
+    """
+    found = command_output([*NVIDIA_SMI, f"--query-{query}={','.join(fields)}"], NVIDIA_SMI_SECONDS)
+    if found is None:
+        return None
+    rows = []
+    for line in found.splitlines():
+        row = [field.strip() for field in line.split(",")]
+        extra = len(row) - len(fields)
+        if extra > 0 and "name" in fields:
+            at = fields.index("name")
+            row[at : at + extra + 1] = [", ".join(row[at : at + extra + 1])]
+        if len(row) == len(fields):
+            rows.append(row)
+    return rows
+
+
+def _proc_stat(pid):
+    """The fields of /proc/PID/stat after the command name, from the state on; [] once the process is
+    gone. The name may hold spaces and parentheses, so it ends at the last ")"."""
+    head, _, fields = _read(f"/proc/{pid}/stat").rpartition(")")
+    return fields.split() if head else []
+
+
+def _environ(pid):
+    """A process's environment entries, such as b"NAME=value"; none when it cannot be read (gone,
+    another user's, or pid is no process ID)."""
+    try:
+        return set(Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0"))
+    except (OSError, ValueError):
+        return set()
+
+
+def _meminfo(key):
+    """A field of /proc/meminfo, such as MemTotal, in bytes; None when unreadable."""
+    found = re.search(rf"^{key}:\s+(\d+) kB", _read("/proc/meminfo"), re.M)
+    return int(found[1]) * 1024 if found else None
+
+
+def _process_ids(*, own=False):
+    """The IDs of the machine's processes; with own, only this user's, apart from this process (another
+    user's process cannot be stopped)."""
+    found = [int(entry) for entry in os.listdir("/proc") if entry.isdigit()]
+    if own:
+        found = [pid for pid in found if pid != os.getpid() and _owner(pid) == os.getuid()]
+    return found
+
+
+def _owner(pid):
+    """The user ID a process runs as; None once it is gone."""
+    try:
+        return os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None
+
+
 def _process(pid):
     """(memory bytes, start time, CPU seconds) of a process; None once it is gone.
 
     Memory is its proportional share (Pss), or its resident size where smaps_rollup is missing.
     """
+    fields = _proc_stat(pid)
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         pss = re.search(r"^Pss:\s+(\d+)", _read(f"/proc/{pid}/smaps_rollup"), re.M)
         if pss:
             memory = int(pss[1]) * 1024
@@ -176,15 +241,10 @@ def _process(pid):
         return None
 
 
-def _every_process():
-    return [int(entry) for entry in os.listdir("/proc") if entry.isdigit()]
-
-
 def _machine(cgroup):
     """What a run can use: CPU model, cores and memory (within its cgroup's limits), Python version."""
     model = re.search(r"^model name\s*:\s*(.+)$", _read("/proc/cpuinfo"), re.M)
-    total = re.search(r"^MemTotal:\s+(\d+) kB", _read("/proc/meminfo"), re.M)
-    cores, memory = len(os.sched_getaffinity(0)), int(total[1]) * 1024 if total else None
+    cores, memory = len(os.sched_getaffinity(0)), _meminfo("MemTotal")
     if cgroup is not None:
         quota = _read(cgroup / "cpu.max").split()
         if len(quota) == 2 and quota[0].isdigit() and quota[1].isdigit():
@@ -283,18 +343,18 @@ class Usage:
 
     def _sample_gpus(self):
         """GPU memory and utilisation; once nvidia-smi fails, GPUs are no longer sampled."""
-        devices = command_output([*NVIDIA_SMI, "--query-gpu=index,uuid,name,memory.used,utilization.gpu"], 10)
-        processes = [*NVIDIA_SMI, "--query-compute-apps=gpu_uuid,pid,used_memory"]
-        apps = "" if self.dedicated or devices is None else command_output(processes, 10)
+        devices = nvidia_smi("gpu", ("index", "uuid", "name", "memory.used", "utilization.gpu"))
+        processes = ("gpu_uuid", "pid", "used_memory")
+        apps = [] if self.dedicated or devices is None else nvidia_smi("compute-apps", processes)
         if devices is None or apps is None:
             self.devices = []
             return
         mine, own = set(self.members()), {}
-        for uuid, pid, used in _rows(apps, 3):
+        for uuid, pid, used in apps:
             if pid.isdigit() and int(pid) in mine:
                 own[uuid] = own.get(uuid, 0) + (_number(used) or 0) * MIB
         self.gpu_memory = 0
-        for index, uuid, name, used, busy in _rows(devices, 5):
+        for index, uuid, name, used, busy in devices:
             if self.devices is not None and not {index, uuid} & set(self.devices):
                 continue
             memory = int((_number(used) or 0) * MIB if self.dedicated else own.get(uuid, 0))
@@ -340,18 +400,12 @@ class Usage:
         return record
 
 
-def _rows(text, width):
-    """The rows of nvidia-smi's CSV output that have width fields."""
-    rows = [[field.strip() for field in line.split(",")] for line in text.splitlines()]
-    return [row for row in rows if len(row) == width]
-
-
 def _measure_container(root):
     """Measure the whole container, which holds only this run, from a daemon thread until exit."""
     cgroup = own_cgroup()
     usage = Usage(
         root,
-        _every_process,
+        _process_ids,
         cgroup=cgroup if cgroup == CGROUP_ROOT else None,
         dedicated=True,
         gpus=os.environ.get("CUDA_VISIBLE_DEVICES"),
@@ -361,7 +415,7 @@ def _measure_container(root):
     def sample():
         while not usage.final:
             usage.tick()
-            time.sleep(1)
+            time.sleep(SELF_TICK_SECONDS)
 
     threading.Thread(target=sample, daemon=True).start()
 

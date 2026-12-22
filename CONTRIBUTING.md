@@ -16,15 +16,17 @@ Ruff enforces PEP 8 (pycodestyle), bugbear checks, import order and a McCabe com
 | --- | --- |
 | `models.py` | Job specifications and records, and job lifecycle rules (`JobRecord.outstanding`, `movable`, `settled()`, `pool`) |
 | `store.py` | The queue database: transactions, filters, each job's latest event, and removing finished jobs' records |
+| `history.py`, `estimates.py` | The usage history in the same database (`UsageHistory`: what runs measured, machine profiles, upload times), and the estimates made from it |
 | `client.py`, `agent.py` | The Python API, and its bounded JSON form for agents |
 | `credentials.py`, `account_export.py` | The credentials file, and the passphrase-encrypted account exports that move accounts between computers |
-| `views.py`, `logcache.py`, `cleanup.py` | Read views across accounts, the log cache, and cleanup planning |
+| `views.py`, `logcache.py`, `cleanup.py` | Read views across accounts (capacity and estimates), the log cache, and cleanup planning |
 | `worker/` | The scheduler, one class per responsibility: `capacity` (the admission rule, shared with the views), `datasets`, `preparation`, `submission`, `polling`, `dispatch`, `downloads`, `retention` (the daily cleanup when `retention_days` is set), and `loop` (the `Worker`) |
-| `providers/` | `base.Provider` and the adapters: `kaggle/` (client, bundles, notebooks, provider) and `ssh.py` with its remote helper `ssh_remote.py` |
+| `providers/` | `base.Provider` and the adapters: `kaggle/` (client, bundles, notebooks, provider) and `ssh.py` (`SshProvider`, over an `SshConnection`: logins, jump host, host keys, commands and SFTP) with its remote helper `ssh_remote.py` |
 | `cli/` | The command line by topic, the agent commands (`cli/agent.py`), and shared options and output |
-| `runtime.py` | The standard-library bootstrap copied into every launch package |
+| `runtime.py` | The standard-library bootstrap copied into every launch package, with the usage sampler and the readers of `/proc` and `nvidia-smi` that the SSH helper shares |
+| `tools/measure/` | The benchmark scripts behind the figures in `docs/measurements.md` |
 
-Tests use a Kaggle adapter with simulated network calls and local execution of generated launchers, and run the SSH adapter with its commands and SFTP served locally. `KGR_TEST_SSH=user@host:port` with `KGR_TEST_SSH_KEY` (and `KGR_TEST_SSH_CONFIG_DIR` holding a `known_hosts` that trusts the machine) also runs a job on a real SSH machine and removes its work directory afterwards. They cover scheduling, restart recovery, submission ambiguity, batch transactions, idempotency, cursor pagination, packaging, downloads, and CLI behavior. Automated tests do not create remote resources.
+Tests use a Kaggle adapter with simulated network calls and local execution of generated launchers, and run the SSH adapter with its commands and SFTP served locally (`tests/fake_ssh.py`). With a container engine the user can reach, `tests/test_real_ssh.py` (marker `real_ssh`) also runs jobs against real OpenSSH servers in throwaway containers; without one those tests skip ([SSH machines: Real-SSH tests](docs/ssh.md#real-ssh-tests)). They cover scheduling, restart recovery, submission ambiguity, batch transactions, idempotency, cursor pagination, packaging, downloads, and CLI behavior. Automated tests do not create remote resources.
 
 ### Adding a provider
 

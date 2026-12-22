@@ -258,11 +258,18 @@ def test_d13_a_saved_archive_that_does_not_match_its_digest_is_rebuilt(tmp_path)
     (tmp_path / "project/train.py").write_text("print('train')\n")
     digest = snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")["digest"]
     payload = tmp_path / "bundles" / digest / "payload.zip"
-    payload.write_bytes(b"not an archive")
-    snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")
-    assert bundle_manifest(tmp_path, digest) == {
-        "train.py": {"sha256": hashlib.sha256(b"print('train')\n").hexdigest(), "size": 15}
-    }
+    original = payload.read_bytes()
+    # Bytes that are no archive, then a valid archive of other files, whose manifest names its own digest.
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/train.py").write_text("print('other')\n")
+    other = snapshot_bundle(tmp_path / "other", ["train.py"], tmp_path / "bundles")["digest"]
+    for wrong in (b"not an archive", (tmp_path / "bundles" / other / "payload.zip").read_bytes()):
+        payload.write_bytes(wrong)
+        snapshot_bundle(tmp_path / "project", ["train.py"], tmp_path / "bundles")
+        assert payload.read_bytes() == original
+        assert bundle_manifest(tmp_path, digest) == {
+            "train.py": {"sha256": hashlib.sha256(b"print('train')\n").hexdigest(), "size": 15}
+        }
 
 
 def test_d13_a_file_that_changes_between_hashing_and_archiving_is_refused(tmp_path, monkeypatch):

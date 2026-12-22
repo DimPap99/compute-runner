@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .bundle import bundle_manifest
+from .history import UsageHistory
 from .models import Config, JobRecord, JobSpec
 from .paths import experiment_folder, run_number
 from .runtime import USAGE_FILE, USAGE_FOLDER, failure_cause, file_digest, safe_relative
@@ -123,7 +124,7 @@ class JobOutputs(OutputSink):
             skip=source_copies(job, store.root),
             strict=strict,
         )
-        self.store, self.job = store, job
+        self.store, self.history, self.job = store, UsageHistory(store), job
         self.receipts = store.output_receipts(job.id)
 
     def place(self, name):
@@ -150,7 +151,7 @@ class JobOutputs(OutputSink):
         if self.job.state == "failed" and attempt.cause == "workload":
             attempt.cause = failure_cause(usage)
             self.job = self.store.update(self.job.id, attempts=self.job.attempts)
-        self.store.record_usage(self.job, attempt.number, usage)
+        self.history.record_usage(self.job, attempt.number, usage)
 
 
 def listed_outputs(job: JobRecord):
@@ -193,7 +194,7 @@ def _time(value):
 def run_record(job: JobRecord, usage: list[dict] = ()) -> dict:
     """job.json: what the run is, how it was started, where it stands, and why an attempt ended.
 
-    usage holds what its attempts measured, as Store.usage reads it.
+    usage holds what its attempts measured, as UsageHistory.usage reads it.
     """
     spec = job.spec
     value = dict(
@@ -312,7 +313,7 @@ def publish(store) -> None:
     rewritten on the job's next change.
     """
     cursor = int(store.meta("views_cursor", 0))
-    folders = set()
+    history, folders = UsageHistory(store), set()
     while True:
         try:
             cursor, more, jobs = store.changes(after=cursor, limit=100)
@@ -323,7 +324,7 @@ def publish(store) -> None:
                 continue
             folders.add(job.result_dir.parent)
             try:
-                atomic_json(job.result_dir / RUN_RECORD, run_record(job, store.usage(job.id)))
+                atomic_json(job.result_dir / RUN_RECORD, run_record(job, history.usage(job.id)))
             except OSError as error:
                 logger.warning("Could not write %s: %s", job.result_dir / RUN_RECORD, error)
         if not more:

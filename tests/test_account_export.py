@@ -3,57 +3,22 @@
 import base64
 import json
 
+import fake_ssh
 import paramiko
 import pytest
-from typer.testing import CliRunner
+from fake_ssh import PASSPHRASE, TWICE, known_key, run, trust
 
-from compute_runner import Account, Client, account_export
-from compute_runner.cli import app
+from compute_runner import Account, Client
 from compute_runner.credentials import account_secrets, credentials_path, imported_key_path
 from compute_runner.models import SshSettings
 from compute_runner.providers import RemoteError
 from compute_runner.providers.ssh import import_host_keys, known_hosts_path
 from compute_runner.security import detected_secret
 
-PASSPHRASE = "correct horse battery"
-TWICE = f"{PASSPHRASE}\n{PASSPHRASE}\n"
 # An SSH key file as it is, CRLF and all; the export carries its bytes unchanged.
 KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjE=\r\n-----END OPENSSH PRIVATE KEY-----\r\n"
 
-
-@pytest.fixture
-def computer(tmp_path, monkeypatch):
-    """use(NAME) switches to a computer of its own: home folder, configuration and state."""
-    monkeypatch.setattr(account_export, "SCRYPT", dict(n=2**10, r=8, p=1))  # Quick, for tests only.
-
-    def use(name):
-        root = tmp_path / name
-        monkeypatch.setenv("HOME", str(root / "home"))
-        monkeypatch.setenv("KGR_CONFIG_DIR", str(root / "config"))
-        monkeypatch.setenv("KGR_STATE_DIR", str(root / "state"))
-        return root
-
-    return use
-
-
-def run(*args, input=None):
-    result = CliRunner().invoke(app, ["--json", *args], input=input)
-    if result.exception and not isinstance(result.exception, SystemExit):
-        raise result.exception
-    return json.loads(result.output.splitlines()[-1])
-
-
-def trust(path, name, key):
-    known = paramiko.HostKeys()
-    if path.is_file():
-        known.load(str(path))
-    known.add(name, key.get_name(), key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    known.save(str(path))
-
-
-def known_key(name):
-    return dict(paramiko.HostKeys(str(known_hosts_path())).lookup(name) or {})
+computer = fake_ssh.computer  # The fixture, found by pytest under this name.
 
 
 @pytest.fixture

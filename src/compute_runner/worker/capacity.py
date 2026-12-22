@@ -1,8 +1,10 @@
 """Each account's slots: what holds them, what the worker last discovered, and who may start now.
 
-The worker's admission rule lives here once. The worker asks obstacle() before a launch, and
-admission() for the job it is about to start; read views ask free(), so what they show is what the
-worker would do.
+The worker's admission rules live here once. The worker asks obstacle() before a launch, and
+admission() for the job it is about to start. Read views ask free(): the slots a new run could take
+now by the account's limits, the runs holding them and its GPU time, as obstacle() counts them. A
+free slot can still hold a particular job back, for the machine's memory or GPU memory
+(admission()), or, with placement "estimate", for a faster slot elsewhere (see placement.py).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from ..models import Config, JobRecord, Pool
 from ..providers import Inventory, safe_message
-from ..providers.base import busy_gpus, other_processes
+from ..providers.base import GpuUse, busy_gpus, other_processes
 from ..store import atomic_json
 from .context import Component
 
@@ -55,7 +57,7 @@ class Discovery:
     gpu_refresh_at: float | None = None
     devices: list = field(default_factory=list)
     memory_available: int | None = None
-    gpus: list = field(default_factory=list)
+    gpus: list[GpuUse] = field(default_factory=list)
 
     @classmethod
     def from_json(cls, value) -> Discovery:
@@ -63,7 +65,9 @@ class Discovery:
         if not isinstance(value, dict):
             return cls()
         names = {item.name for item in fields(cls)}
-        return cls(**{name: item for name, item in value.items() if name in names})
+        found = cls(**{name: item for name, item in value.items() if name in names})
+        found.gpus = [GpuUse.from_json(gpu) for gpu in found.gpus]
+        return found
 
     @property
     def known(self) -> bool:
@@ -83,6 +87,30 @@ class Discovery:
 
     def age(self, now: float) -> int | None:
         return None if self.checked_at is None else max(0, round(now - self.checked_at))
+
+    def memory_short(self, account: str, peak: int | None, reserved: int) -> str | None:
+        """Why the available memory, less reserved bytes, is below MEMORY_MARGIN times a job's peak
+        on the account (D-8); None when it is not, or either is unknown."""
+        if self.memory_available is None or not peak:
+            return None
+        available = self.memory_available - reserved
+        if available >= MEMORY_MARGIN * peak:
+            return None
+        return (
+            f"Waiting for memory on {account}: {gib(available)} available, below {MEMORY_MARGIN} times "
+            f"the job's estimated peak of {gib(peak)}"
+        )
+
+    def gpu_short(self, account: str, peak: int | None, taken: int) -> str | None:
+        """Why no free GPU has a job's GPU memory peak free on the account, once taken runs have the
+        free GPUs a new run gets first (GpuUse.most_free_first); None when one has, or when a
+        remaining free GPU's memory or the peak is unknown (D-8)."""
+        if not peak or not self.gpus:
+            return None
+        left = sorted((gpu for gpu in self.gpus if gpu.free), key=GpuUse.most_free_first)[taken:]
+        if any(gpu.memory_free is None or gpu.memory_free >= peak for gpu in left):
+            return None
+        return f"Waiting for GPU memory on {account}: no free GPU has the job's estimated peak of {gib(peak)}"
 
 
 class DiscoveryFile:
@@ -111,10 +139,16 @@ class Capacity:
     """Slots on each account: this queue's outstanding runs plus other runs discovered there."""
 
     def __init__(self, config: Config, discovery: dict[str, Discovery], jobs: list[JobRecord]):
-        """jobs are this queue's active jobs; the outstanding ones hold slots."""
+        """jobs are this queue's active jobs; the outstanding ones hold slots. discovery may be the
+        Discoverer's own, which its refreshes keep current."""
         self.config = config
         self.discovery = discovery
         self.jobs = jobs
+
+    def track(self, job: JobRecord) -> None:
+        """Count a job of this queue as it is now, such as one the worker just launched, instead of as
+        it was when jobs were read."""
+        self.jobs = [*(other for other in self.jobs if other.id != job.id), job]
 
     def _found(self, account: str) -> Discovery:
         return self.discovery.get(account) or Discovery()
@@ -166,8 +200,9 @@ class Capacity:
 
     def admission(self, job: JobRecord, account: str, estimator: Estimator) -> str | None:
         """Why the account's machine cannot take the job now, for memory or GPU memory; None if it can
-        (D-8). Only where the last discovery read the machine and the job has an estimate there: else
-        the slots alone decide, and with no estimate a GPU job needs a GPU nobody uses (see used).
+        (D-8; Discovery.memory_short and gpu_short). Only where the last discovery read the machine
+        and the job has an estimate there: else the slots alone decide, and with no estimate a GPU
+        job needs a GPU nobody uses (see used).
 
         This queue's runs on the account that the provider accepted after the reading, or has not
         accepted yet, are not in it: their estimated peaks come off the memory it found, and they took
@@ -184,39 +219,13 @@ class Capacity:
             for run in self.holders(account)
             if run.attempts[-1].accepted_at is None or run.attempts[-1].accepted_at > found.checked_at
         ]
-        short = self._memory_short(account, found, estimate.memory_peak, since, estimator)
+        peaks = (estimator.estimate(run, account) for run in since)
+        reserved = sum(other.memory_peak or 0 for other in peaks if other)
+        short = found.memory_short(account, estimate.memory_peak, reserved)
         if short is None and job.spec.gpu:
-            short = self._gpu_memory_short(account, found, estimate.gpu_memory_peak, since)
+            taken = sum(run.pool == "gpu" for run in since)
+            short = found.gpu_short(account, estimate.gpu_memory_peak, taken)
         return short
-
-    @staticmethod
-    def _memory_short(account, found: Discovery, peak, since, estimator: Estimator) -> str | None:
-        """Why available memory, less the peaks of the runs since the reading, is below MEMORY_MARGIN
-        times the job's peak; None when it is not, or either is unknown."""
-        if found.memory_available is None or not peak:
-            return None
-        estimates = (estimator.estimate(run, account) for run in since)
-        reserved = sum(other.memory_peak or 0 for other in estimates if other)
-        available = found.memory_available - reserved
-        if available >= MEMORY_MARGIN * peak:
-            return None
-        return (
-            f"Waiting for memory on {account}: {gib(available)} available, below {MEMORY_MARGIN} times "
-            f"the job's estimated peak of {gib(peak)}"
-        )
-
-    @staticmethod
-    def _gpu_memory_short(account, found: Discovery, peak, since) -> str | None:
-        """Why no GPU that is free has the job's GPU memory peak free; None when one does, or when a free
-        GPU's memory or the peak is unknown."""
-        if not peak or not found.gpus:
-            return None
-        free = [gpu.get("memory_free") for gpu in found.gpus if not (gpu.get("ours") or gpu.get("foreign"))]
-        free.sort(key=lambda memory: memory or 0, reverse=True)
-        left = free[sum(run.pool == "gpu" for run in since) :]
-        if any(memory is None or memory >= peak for memory in left):
-            return None
-        return f"Waiting for GPU memory on {account}: no free GPU has the job's estimated peak of {gib(peak)}"
 
     def free(self, account: str, pool: Pool) -> int | None:
         """How many new runs could start on the account now; None while its runs are unknown."""

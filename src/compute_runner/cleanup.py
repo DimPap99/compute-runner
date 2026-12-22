@@ -71,13 +71,8 @@ class JobIndex:
         self.attempts = {(a.account, a.ref.lower()): job for job in jobs for a in job.attempts}
         self.digests: dict[str, list[JobRecord]] = {}
         for job in jobs:
-            for digest in self._digests(job):
+            for digest in {bundle["digest"] for bundle in job.bundles().values()}:
                 self.digests.setdefault(digest, []).append(job)
-
-    @staticmethod
-    def _digests(job: JobRecord) -> set[str]:
-        bundles = [job.snapshot["source"], *job.snapshot["inputs"].values(), *job.transfers.values()]
-        return {bundle["digest"] for bundle in bundles}
 
     def users(self, digest: str) -> list[JobRecord]:
         """Jobs using the bundle; digest may be a prefix, as Kaggle dataset names hold 40 characters."""

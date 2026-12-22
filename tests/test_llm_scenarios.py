@@ -285,7 +285,7 @@ def test_runtime_outputs_exclude_source_copies_but_keep_new_files(setup, tmp_pat
     # what the run measured beside them and in the queue.
     assert (job.result_dir / "outputs/metrics.json").read_text() == "7"
     assert (job.result_dir / "working/project/checkpoint.bin").read_text() == "weights"
-    assert (job.result_dir / "usage.json").is_file() and len(client.store.usage(job.id)) == 1
+    assert (job.result_dir / "usage.json").is_file() and len(client.history.usage(job.id)) == 1
     assert client.store.output_receipts(job.id) == receipts
 
 
@@ -368,8 +368,7 @@ def test_push_reference_case_differences_are_accepted(setup):
     original = backend.push
 
     def push(folder, **options):
-        result = original(folder, **options)
-        return result | {"ref": result["ref"].upper()}
+        return original(folder, **options).upper()
 
     backend.push = push
     job = client.submit(spec)

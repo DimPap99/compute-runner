@@ -102,7 +102,7 @@ class Preparer(Component):
             self._spent[key] = self._spent.get(key, 0.0) + time.monotonic() - started
         if ref is not None:
             seconds = self._spent.pop(key)
-            self.store.record_upload(job.account, bundle["digest"], bytes=bundle["bytes"], seconds=seconds)
+            self.history.record_upload(job.account, bundle["digest"], bytes=bundle["bytes"], seconds=seconds)
         return ref
 
     def _preparing(self, job: JobRecord) -> bool:

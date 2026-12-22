@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from ..history import UsageHistory
 from ..models import ACTIVE, PENDING, Config
 from ..results import publish
 from ..store import Store
@@ -38,7 +39,7 @@ class Worker:
         self.config = config
         self.store = store or Store(config.state_dir)
         self.stop_event = threading.Event()
-        context = WorkerContext(config, provider, self.store)
+        context = WorkerContext(config, provider, self.store, UsageHistory(self.store))
         self.discoverer = Discoverer(context)
         datasets = DatasetAccess(context)
         self.poller = Poller(context, self.discoverer)

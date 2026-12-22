@@ -10,9 +10,9 @@ from typing import Annotated
 
 import typer
 
-from ..agent import Estimates
 from ..logcache import LogCache
 from ..models import HALTED, JobSpec
+from ..views import EstimateView
 from .common import client, full_id, output, selected
 from .options import AccountOption, BatchOption, StatesOption, workload_options
 from .output import job_dict
@@ -38,10 +38,10 @@ def submit(
     """Queue a script, notebook, project YAML or jobs: YAML; --dry-run lists the files to upload."""
     out = output(ctx)
     if dry_run:
-        found, view, plans = client(ctx), Estimates(client(ctx)), []
+        found, view, plans = client(ctx), EstimateView(client(ctx)), []
         for spec in specs:
             plan = found.preview(spec, account)
-            plans.append(plan | {"estimates": view.job(found.draft(spec, plan, account))["accounts"]})
+            plans.append(plan | {"estimates": view.spec(spec, account, plan)["accounts"]})
         out.emit(plans)
         return
     jobs = client(ctx).submit_many(specs, request_key=request_key, account=account)
@@ -58,7 +58,7 @@ def submit(
 def status(ctx: typer.Context, job_id: str):
     """Print a job's full record, and what its runs measured (usage)."""
     job = client(ctx).get(full_id(ctx, job_id))
-    output(ctx).emit(job_dict(job) | {"usage": client(ctx).store.usage(job.id)})
+    output(ctx).emit(job_dict(job) | {"usage": client(ctx).history.usage(job.id)})
 
 
 def watch(ctx: typer.Context, job_id: str):

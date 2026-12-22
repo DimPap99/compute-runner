@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import real_ssh
-from test_ssh import running, settle
+from fake_ssh import running, settle
 
 from compute_runner import JobSpec
 from compute_runner.bundle import bundle_payload, snapshot_bundle
@@ -110,7 +110,7 @@ def test_d11_an_upload_cut_off_over_real_sftp_resumes(machines, tmp_path, monkey
 
     def cut():
         if dropping[0]:
-            provider._ssh().get_transport().close()
+            provider.connection.client().get_transport().close()
 
     monkeypatch.setattr(ssh, "bundle_payload", lambda state_dir, digest: Watched(local))
     with pytest.raises(RemoteError):

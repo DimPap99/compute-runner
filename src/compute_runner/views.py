@@ -1,4 +1,4 @@
-"""Read-only views across accounts, built on the worker's own capacity rules.
+"""Read-only views across accounts, built on the worker's own capacity rules and estimates.
 
 Local by default: this queue's jobs and the worker's last discovery. Live views ask every
 provider now instead (on Kaggle, a request per notebook run in the last 24 hours).
@@ -10,9 +10,11 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from .models import ACTIVE, Account, Pool
+from .estimates import MIN_RUNS, Estimator
+from .models import ACTIVE, Account, JobRecord, JobSpec, Pool
 from .providers import safe_message, short
 from .worker.capacity import POOLS, Capacity, Discovery, DiscoveryFile
+from .worker.placement import Slots, accepts, clock
 
 
 class CapacityView:
@@ -87,16 +89,16 @@ class CapacityView:
         """What the last reading of an account's machine found (D-8): the memory available to new work,
         and each GPU its jobs may use, with its free and total memory, how many other processes use it
         (other_processes; null: they could not be read) and whether a run of this runner holds it
-        (ours). profile is the machine as its runs recorded it (Store.machine_profiles)."""
+        (ours). profile is the machine as its runs recorded it (UsageHistory.machine_profiles)."""
         found = self.found[account]
         gpus = [
             dict(
-                index=gpu["index"],
-                name=gpu.get("name"),
-                memory_free=gpu.get("memory_free"),
-                memory_total=gpu.get("memory_total"),
-                other_processes=gpu.get("foreign"),
-                ours=gpu.get("ours"),
+                index=gpu.index,
+                name=gpu.name,
+                memory_free=gpu.memory_free,
+                memory_total=gpu.memory_total,
+                other_processes=gpu.foreign,
+                ours=gpu.ours,
             )
             for gpu in found.gpus
         ]
@@ -176,3 +178,52 @@ class CapacityView:
     def counts(runs: list[dict]) -> dict:
         found = Counter(run["resource"] for run in runs)
         return {kind: found[kind] for kind in (*POOLS, "unknown")}
+
+
+class EstimateView:
+    """Each account's estimate for jobs, and when they could start and finish there (D-7).
+
+    One Estimator and one slot model serve a whole response; both read local state only, the slots
+    from the worker's last discovery, as CapacityView does.
+    """
+
+    def __init__(self, client):
+        view = CapacityView(client)
+        self.client, self.now = client, view.now
+        self.estimator = Estimator(client.history, client.config)
+        self.slots = Slots.build(view.capacity, self.estimator, client.store.list({"preparing"}), self.now)
+
+    def spec(self, spec: JobSpec, account: str | None = None, plan: dict | None = None) -> dict:
+        """job() of the job that submitting spec on account would queue (Client.draft). plan is the
+        spec's preview when the caller has it: making one scans the project (Client.preview)."""
+        plan = plan or self.client.preview(spec, account)
+        return self.job(self.client.draft(spec, plan, account))
+
+    def job(self, job: JobRecord) -> dict:
+        """The job's name and parameters, and an entry for each account that can run its spec."""
+        accounts = [
+            self._account(job, account.id)
+            for account in self.client.config.accounts
+            if accepts(self.client.provider(account.id), job.spec)
+        ]
+        return dict(name=short(job.spec.name, 100), params=job.spec.params, accounts=accounts)
+
+    def _account(self, job, account: str) -> dict:
+        found = self.estimator.estimate(job, account)
+        if found is None:
+            return dict(
+                account=account, run=None, note=f"No estimate: fewer than {MIN_RUNS} similar earlier runs"
+            )
+        # The earliest slot there, without the others this response estimates.
+        start = self.slots.earliest((account, job.pool))
+        return dict(
+            account=account,
+            run=dict(seconds=round(found.seconds), low=round(found.low), high=round(found.high)),
+            setup=round(found.setup),
+            upload=round(found.upload),
+            start=clock(start),
+            finish=clock(start + found.total),
+            category=found.category,
+            runs=found.runs,
+            memory_peak=found.memory_peak,
+        )

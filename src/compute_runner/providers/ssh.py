@@ -30,7 +30,7 @@ from ..store import atomic_json, atomic_write, config_path
 from . import RemoteError
 from .base import Artifact, Inventory, Provider, busy_gpus, other_processes
 from .launch import launch_config, write_launcher
-from .ssh_remote import ARTIFACT_FOLDERS, TRANSIENT_EXIT
+from .ssh_remote import ARTIFACT_FOLDERS, HELPER_GONE_EXIT, TRANSIENT_EXIT
 
 try:
     import paramiko
@@ -154,42 +154,112 @@ def import_host_keys(account: Account, exported: dict[str, str], *, jump=False) 
     return _remember_host_keys(name, keys)
 
 
-# NAME:/PATH#FINGERPRINT as resolve_dataset pins it; NAME: and #FINGERPRINT are optional.
-PINNED = re.compile(r"^(?:(?P<machine>[A-Za-z0-9_-]+):)?(?P<path>/.*?)(?:#(?P<version>[0-9a-f]{16}))?$")
+class SshConnection:
+    """The logins to an SSH account's machine, through its jump host when it has one: host-key trust,
+    commands and SFTP sessions.
 
+    Both logins are made again when either has dropped. logins counts the times they were made: a
+    new login may reach a machine that changed meanwhile (see SshProvider._helper_path).
+    """
 
-def _location(ref: str) -> tuple[str | None, str]:
-    """The machine a reference names, if any, and its path."""
-    match = PINNED.match(ref)
-    if match is None:
-        raise ValueError(f"Not a path on an SSH machine: {ref}")
-    return match["machine"], match["path"]
-
-
-def _path(ref: str) -> str:
-    return _location(ref)[1]
-
-
-class SshProvider(Provider):
-    # How long a stopped workload may take to exit after SIGTERM before it is killed.
-    stop_grace_seconds = 20
-    # How often the supervisor samples a run and saves its usage (runtime.INTERVALS when None).
-    usage_intervals = None
-
-    def __init__(self, account: Account, state_dir: Path, *, strict=False):
-        _need_paramiko()
-        super().__init__(account, state_dir, strict=strict)
+    def __init__(self, account: Account):
+        self.account = account
         self.settings = account.ssh
+        self.logins = 0
         self._clients = []  # Logged in: the jump host's client, if any, then the machine's.
         self._lock = threading.Lock()
-        self._workdir = None
-        self._helper = None
-
-    # Connection -------------------------------------------------------------------------------
 
     @property
-    def _host_key_name(self):
+    def name(self) -> str:
+        """The machine's name in known_hosts and in messages: HOST, or [HOST]:PORT."""
         return _host_key_name(self.settings.host, self.settings.port)
+
+    def client(self):
+        """The machine's client; both connections are made again when either has dropped."""
+        with self._lock:
+            if not self._clients or not all(_active(client) for client in self._clients):
+                for client in self._clients:
+                    client.close()
+                self._clients = self._connect(paramiko.RejectPolicy())
+                self.logins += 1
+            return self._clients[-1]
+
+    def run(self, command, *, timeout=COMMAND_SECONDS) -> tuple[int, str, str]:
+        """Run a command line on the machine: (exit status, standard output, standard error)."""
+        try:
+            _, stdout, stderr = self.client().exec_command(command, timeout=timeout)
+            output = stdout.read().decode(errors="replace")
+            error = stderr.read().decode(errors="replace")
+            code = stdout.channel.recv_exit_status()
+        except (paramiko.SSHException, OSError, EOFError, socket.timeout) as error:
+            raise RemoteError(f"SSH command on {self.name} failed: {error}") from error
+        if code == -1:  # No exit status: the connection dropped, or a signal killed the command.
+            raise RemoteError(f"SSH command on {self.name} ended without an exit status")
+        return code, output, error
+
+    @contextlib.contextmanager
+    def sftp_session(self, action):
+        """An SFTP session, closed afterwards; a transport failure becomes "ACTION failed: ..."."""
+        sftp = self._sftp()
+        try:
+            yield sftp
+        except TRANSPORT_ERRORS as error:
+            raise RemoteError(f"{action} failed: {error}") from error
+        finally:
+            sftp.close()
+
+    def _sftp(self):
+        try:
+            return self.client().open_sftp()
+        except (paramiko.SSHException, OSError, EOFError) as error:
+            raise RemoteError(f"SFTP to {self.name} failed: {error}") from error
+
+    def trust_host(self) -> dict[str, str]:
+        """Accept the machine's host key, and its jump host's, where none is known yet.
+
+        Returns their fingerprints: {"host_key": ..., "jump_host_key": ...}, the latter only with a
+        jump host. Keys are read without logging in, so no password or key reaches an unverified
+        host: the jump host's first, then the machine's through a channel of a login to the jump
+        host, whose key is known by then. A key that differs from a known one is refused, as on
+        every connection.
+        """
+        if not self.settings.jump:
+            return {"host_key": self._trust(self.settings.host, self.settings.port)}
+        user, host, port = self.settings.jump_hop
+        found = {"jump_host_key": self._trust(host, port)}
+        jump = self._login(paramiko.RejectPolicy(), self._secrets(), user, host, port)
+        try:
+            found["host_key"] = self._trust(self.settings.host, self.settings.port, via=jump)
+        finally:
+            jump.close()
+        return found
+
+    def _trust(self, host, port, via=None) -> str:
+        """Read a host's key without logging in, remember it unless known, and return its fingerprint.
+
+        via is a logged-in jump host client to reach the host through.
+        """
+        name = _host_key_name(host, port)
+        saved = _known_host_keys(name)
+        try:
+            connection = self._tunnel(via, host, port) if via else socket.create_connection((host, port), 30)
+            with contextlib.closing(connection):
+                transport = paramiko.Transport(connection)
+                try:
+                    # Ask for a key type already saved for the host first, as ssh does.
+                    options = transport.get_security_options()
+                    options.key_types = [
+                        *(kind for kind in options.key_types if kind in saved),
+                        *(kind for kind in options.key_types if kind not in saved),
+                    ]
+                    transport.start_client(timeout=30)
+                    key = transport.get_remote_server_key()
+                finally:
+                    transport.close()
+        except TRANSPORT_ERRORS as error:
+            raise RemoteError(f"Cannot read the host key of {name}: {error}") from error
+        _remember_host_keys(name, {key.get_name(): key})
+        return key.fingerprint
 
     def _connect(self, policy) -> list:
         """Log in to the machine, through its jump host when it has one; returns the clients, the
@@ -277,91 +347,36 @@ class SshProvider(Provider):
             name = _host_key_name(host, port)
             raise RemoteError(f"The jump host {self.settings.jump} cannot reach {name}: {error}") from error
 
-    def _ssh(self):
-        """The machine's client; both connections are made again when either has dropped."""
-        with self._lock:
-            if not self._clients or not all(_active(client) for client in self._clients):
-                for client in self._clients:
-                    client.close()
-                self._clients = self._connect(paramiko.RejectPolicy())
-                self._helper = None
-            return self._clients[-1]
 
-    def trust_host(self) -> dict[str, str]:
-        """Accept the machine's host key, and its jump host's, where none is known yet.
+# NAME:/PATH#FINGERPRINT as resolve_dataset pins it; NAME: and #FINGERPRINT are optional.
+PINNED = re.compile(r"^(?:(?P<machine>[A-Za-z0-9_-]+):)?(?P<path>/.*?)(?:#(?P<version>[0-9a-f]{16}))?$")
 
-        Returns their fingerprints: {"host_key": ..., "jump_host_key": ...}, the latter only with a
-        jump host. Keys are read without logging in, so no password or key reaches an unverified
-        host: the jump host's first, then the machine's through a channel of a login to the jump
-        host, whose key is known by then. A key that differs from a known one is refused, as on
-        every connection.
-        """
-        if not self.settings.jump:
-            return {"host_key": self._trust(self.settings.host, self.settings.port)}
-        user, host, port = self.settings.jump_hop
-        found = {"jump_host_key": self._trust(host, port)}
-        jump = self._login(paramiko.RejectPolicy(), self._secrets(), user, host, port)
-        try:
-            found["host_key"] = self._trust(self.settings.host, self.settings.port, via=jump)
-        finally:
-            jump.close()
-        return found
 
-    def _trust(self, host, port, via=None) -> str:
-        """Read a host's key without logging in, remember it unless known, and return its fingerprint.
+def _location(ref: str) -> tuple[str | None, str]:
+    """The machine a reference names, if any, and its path."""
+    match = PINNED.match(ref)
+    if match is None:
+        raise ValueError(f"Not a path on an SSH machine: {ref}")
+    return match["machine"], match["path"]
 
-        via is a logged-in jump host client to reach the host through.
-        """
-        name = _host_key_name(host, port)
-        saved = _known_host_keys(name)
-        try:
-            connection = self._tunnel(via, host, port) if via else socket.create_connection((host, port), 30)
-            with contextlib.closing(connection):
-                transport = paramiko.Transport(connection)
-                try:
-                    # Ask for a key type already saved for the host first, as ssh does.
-                    options = transport.get_security_options()
-                    options.key_types = [
-                        *(kind for kind in options.key_types if kind in saved),
-                        *(kind for kind in options.key_types if kind not in saved),
-                    ]
-                    transport.start_client(timeout=30)
-                    key = transport.get_remote_server_key()
-                finally:
-                    transport.close()
-        except TRANSPORT_ERRORS as error:
-            raise RemoteError(f"Cannot read the host key of {name}: {error}") from error
-        _remember_host_keys(name, {key.get_name(): key})
-        return key.fingerprint
 
-    def _exec(self, command, *, timeout=COMMAND_SECONDS):
-        try:
-            _, stdout, stderr = self._ssh().exec_command(command, timeout=timeout)
-            output = stdout.read().decode(errors="replace")
-            error = stderr.read().decode(errors="replace")
-            code = stdout.channel.recv_exit_status()
-        except (paramiko.SSHException, OSError, EOFError, socket.timeout) as error:
-            raise RemoteError(f"SSH command on {self._host_key_name} failed: {error}") from error
-        if code == -1:  # No exit status: the connection dropped, or a signal killed the command.
-            raise RemoteError(f"SSH command on {self._host_key_name} ended without an exit status")
-        return code, output, error
+def _path(ref: str) -> str:
+    return _location(ref)[1]
 
-    def _sftp(self):
-        try:
-            return self._ssh().open_sftp()
-        except (paramiko.SSHException, OSError, EOFError) as error:
-            raise RemoteError(f"SFTP to {self._host_key_name} failed: {error}") from error
 
-    @contextlib.contextmanager
-    def _sftp_session(self, action):
-        """An SFTP session, closed afterwards; a transport failure becomes "ACTION failed: ..."."""
-        sftp = self._sftp()
-        try:
-            yield sftp
-        except TRANSPORT_ERRORS as error:
-            raise RemoteError(f"{action} failed: {error}") from error
-        finally:
-            sftp.close()
+class SshProvider(Provider):
+    # How long a stopped workload may take to exit after SIGTERM before it is killed.
+    stop_grace_seconds = 20
+    # How often the supervisor samples a run and saves its usage (runtime.INTERVALS when None).
+    usage_intervals = None
+
+    def __init__(self, account: Account, state_dir: Path, *, strict=False):
+        _need_paramiko()
+        super().__init__(account, state_dir, strict=strict)
+        self.settings = account.ssh
+        self.connection = SshConnection(account)
+        self._workdir = None
+        self._helper = None  # The helper's path, and the login it was checked on (see _helper_path).
 
     # Remote helper ----------------------------------------------------------------------------
 
@@ -369,7 +384,7 @@ class SshProvider(Provider):
     def workdir(self) -> str:
         """The absolute work directory on the machine."""
         if self._workdir is None:
-            with self._sftp_session(f"Finding the home folder on {self._host_key_name}") as sftp:
+            with self.connection.sftp_session(f"Finding the home folder on {self.connection.name}") as sftp:
                 home = sftp.normalize(".")
             self._workdir = posixpath.join(home, self.settings.workdir)
         return self._workdir
@@ -388,53 +403,55 @@ class SshProvider(Provider):
     def _helper_path(self):
         """Upload runtime.py with the helper appended, once per version, and return its path.
 
-        After uploading a new version, the versions no process runs are removed, as housekeeping
-        that never fails the call it happens in.
+        It is checked again after each new login of the connection, which may reach a machine that
+        changed meanwhile. After uploading a new version, the versions no process runs are removed,
+        as housekeeping that never fails the call it happens in.
         """
-        if self._helper is None:
+        if self._helper is None or self._helper[1] != self.connection.logins:
             code = Path(runtime.__file__).read_text() + "\n" + HELPER.read_text()
             name = f"kgr_helper_{hashlib.sha256(code.encode()).hexdigest()[:16]}.py"
             path = posixpath.join(self.workdir, "lib", name)
             uploaded = False
-            with self._sftp_session(f"Uploading the helper to {self._host_key_name}") as sftp:
+            with self.connection.sftp_session(f"Uploading the helper to {self.connection.name}") as sftp:
                 self._mkdirs(sftp, posixpath.dirname(path))
                 try:
                     sftp.stat(path)
                 except FileNotFoundError:
                     self._put_bytes(sftp, code.encode(), path)
                     uploaded = True
-            self._helper = path
+            self._helper = (path, self.connection.logins)
             if uploaded:
                 with contextlib.suppress(RemoteError):
                     self._call("prune_helpers", current=path)
-        return self._helper
+        return self._helper[0]
 
     def _call(self, command, **arguments):
         helper = self._helper_path()
-        line = " ".join(
+        quoted = [
             shlex.quote(part) for part in [self.settings.python, helper, command, json.dumps(arguments)]
-        )
+        ]
+        # The helper's file is checked first: another runner's upload of its version may have pruned it.
+        # The login shell runs the line; test and || work alike in sh, bash, zsh and csh (own knowledge).
+        line = f"test -f {quoted[1]} || exit {HELPER_GONE_EXIT}; {' '.join(quoted)}"
         # Unpacking, hashing outputs and fingerprinting folders scale with the data.
-        code, output, error = self._exec(
+        code, output, error = self.connection.run(
             line, timeout=LONG_COMMAND_SECONDS if command in LONG else COMMAND_SECONDS
         )
+        if code == HELPER_GONE_EXIT:  # A passing failure: the next call uploads the helper again.
+            self._helper = None
+            raise RemoteError(f"{command} on {self.connection.name} failed: the helper {helper} is gone")
         if code != 0:
             detail = (
-                f"{command} on {self._host_key_name} failed: "
+                f"{command} on {self.connection.name} failed: "
                 + (error.strip().splitlines() or ["no output"])[-1]
             )
-            # Pruned by another runner's upload of its version (see _helper_path): a passing failure,
-            # and the next call uploads it again. Python's words for a missing script (own knowledge).
-            if "can't open file" in error and posixpath.basename(helper) in error:
-                self._helper = None
-                raise RemoteError(detail)
             if code == TRANSIENT_EXIT:
                 raise RemoteError(detail)
             raise RemoteError(detail, "invalid", definitive=True)
         # The answer is the last line: login scripts may print before it.
         lines = output.strip().splitlines()
         if not lines:
-            raise RemoteError(f"{command} on {self._host_key_name} gave no answer")
+            raise RemoteError(f"{command} on {self.connection.name} gave no answer")
         return json.loads(lines[-1])
 
     @staticmethod
@@ -500,7 +517,7 @@ class SshProvider(Provider):
         found = self._call("part", path=part)
         resume = 0 < found["bytes"] <= size and runtime.file_digest(local, found["bytes"]) == found["sha256"]
         offset = found["bytes"] if resume else 0
-        with self._sftp_session(action) as sftp:
+        with self.connection.sftp_session(action) as sftp:
             self._mkdirs(sftp, posixpath.dirname(remote))
             with sftp.open(part, "r+b" if resume else "wb") as stream, local.open("rb") as source:
                 stream.set_pipelined(True)
@@ -525,7 +542,7 @@ class SshProvider(Provider):
 
     def fetch_dataset(self, ref, destination: Path):
         """Copy a file or folder from this machine, as plain files."""
-        with self._sftp_session(f"Copying {ref} from {self._host_key_name}") as sftp:
+        with self.connection.sftp_session(f"Copying {ref} from {self.connection.name}") as sftp:
             self._get_tree(sftp, _path(ref), destination)
 
     def _get_tree(self, sftp, path, destination):
@@ -591,14 +608,14 @@ class SshProvider(Provider):
         atomic_json(folder / "run.json", settings)
         return ref
 
-    def submit(self, job: JobRecord) -> dict:
+    def submit(self, job: JobRecord) -> None:
         attempt = job.attempts[-1]
         run = self._run_dir(attempt.ref)
         folder = self.attempt_folder(job, attempt.number)
         # Until the start command runs, nothing can have launched: failures are definitive.
         try:
             env = {"CUDA_VISIBLE_DEVICES": self._free_gpu() if job.spec.gpu else ""}
-            with self._sftp_session("Uploading the launch package") as sftp:
+            with self.connection.sftp_session("Uploading the launch package") as sftp:
                 self._mkdirs(sftp, posixpath.join(run, "working"))
                 for path in sorted(folder.iterdir()):
                     if path.is_file():
@@ -606,25 +623,24 @@ class SshProvider(Provider):
         except RemoteError as error:
             raise RemoteError(str(error), error.kind, definitive=True) from error
         self._call("start", run=run, env=env)
-        return {}
 
     def _free_gpu(self) -> str:
-        """The GPU a new run gets, from a reading made now (D-8): of those the account may use, one that
-        no run of this runner holds and no other process uses, or whose processes cannot be read; the
-        one with the most free memory, then the lowest index. The worker's discovery may be minutes old.
+        """The GPU a new run gets, from a reading made now (D-8): of those the account may use, a free
+        one (GpuUse.free: no run of this runner holds it and no other process uses it, or its processes
+        cannot be read), the first by GpuUse.most_free_first. The worker's discovery may be minutes old.
         """
-        gpus = self._gpus(self._call("inventory", root=self._runs))
-        free = [gpu for gpu in gpus if not gpu["ours"] and not gpu["foreign"]]
+        gpus = self.inventory().gpus
+        free = [gpu for gpu in gpus if gpu.free]
         if not free:
             busy = busy_gpus(gpus)
             message = f"Every GPU on {self.account.id} is in use"
             if busy:
                 message += f": {other_processes(busy, len(gpus))}"
             raise RemoteError(message, "capacity", definitive=True)
-        return str(max(free, key=lambda gpu: (gpu["memory_free"] or 0, -gpu["index"]))["index"])
+        return str(min(free, key=lambda gpu: gpu.most_free_first()).index)
 
     def _gpus(self, found: dict) -> list[dict]:
-        """The GPUs runs may use (Inventory.gpus), from the helper's inventory: each one's use as
+        """The GPUs runs may use, as JSON (GpuUse.from_json), from the helper's inventory: each one's use as
         nvidia-smi lists it (see ssh_remote.gpu_use; unknown for one it does not list), and ours when
         a run of this runner holds it."""
         listed = {gpu["index"]: gpu for gpu in found["gpus"]}
@@ -639,7 +655,7 @@ class SshProvider(Provider):
         found = self._call("status", run=self._run_dir(ref))
         # A package uploaded but never started is no run either.
         if found.get("missing") or found["state"] == "staged":
-            raise RemoteError(f"No run {ref} on {self._host_key_name}", "missing", definitive=True)
+            raise RemoteError(f"No run {ref} on {self.connection.name}", "missing", definitive=True)
         state = found["state"] if found["state"] in STATES else None
         return dict(
             state=state,
@@ -729,7 +745,7 @@ class SshProvider(Provider):
         self._call("remove", root=self.workdir, kind=artifact.kind, name=artifact.name)
 
     def _read(self, ref, *, tail=None):
-        with self._sftp_session(f"Reading the log of {ref}") as sftp:
+        with self.connection.sftp_session(f"Reading the log of {ref}") as sftp:
             try:
                 with sftp.open(posixpath.join(self._run_dir(ref), "run.log"), "rb") as stream:
                     if tail is not None:
@@ -749,7 +765,7 @@ class SshProvider(Provider):
         # Read only what was appended, and never split a UTF-8 character between reads.
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         offset = 0
-        with self._sftp_session(f"Following the log of {ref}") as sftp:
+        with self.connection.sftp_session(f"Following the log of {ref}") as sftp:
             while True:
                 finished = self.status(ref)["state"] not in {"queued", "running"}
                 data = self._appended(sftp, ref, offset)
@@ -777,7 +793,7 @@ class SshProvider(Provider):
         run = self._run_dir(ref)
         sink.log(self._read(ref))
         listed = self._call("files", root=posixpath.join(run, "working"))["files"]
-        with self._sftp_session(f"Downloading outputs of {ref}") as sftp:
+        with self.connection.sftp_session(f"Downloading outputs of {ref}") as sftp:
             for item in listed:
                 target = sink.target(item["name"])
                 if target is None:

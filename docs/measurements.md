@@ -13,11 +13,11 @@ Every timing or size figure used in a design decision, with the setup it came fr
 | Background load | the owner's worker service was running (pid 202617), and other agents worked in parallel. Not controlled |
 | Repetitions | best of N per figure, N given per row; no seeds unless given |
 
-Scripts:
-- Audit: `bench.py`, `bench2.py`, `bench3.py`, `measure1.py`–`measure5.py` and `hl.py` in the scratchpad folder.
-- Screen benchmark: `bench_screen.py`, `equivalence.py`, `equivalence2.py`, and `security_before.py` (a copy of `security.py` at HEAD).
+Scripts, in `tools/measure/`:
+- Audit: `bench.py`, `bench2.py`, `bench3.py`, `measure1.py`–`measure5.py` and `hl.py`.
+- Screen benchmark: `bench_screen.py`, `equivalence.py`, `equivalence2.py`, and `security_before.py` (a copy of `security.py` at HEAD `a83f0a4`).
 
-The scratchpad is temporary, so copy these scripts elsewhere if you want to keep them.
+They were copied from the scratchpad folder after the runs. Since then, the paths they had written in (the scratchpad's `state`, `s2` and `bench/` folders, `db/q.sqlite3`, and the two `security.py` files `equivalence.py` compares) are command-line arguments, each script's docstring says which, and the code is formatted to the project's lint rules; what they measure is unchanged. The copies have not been run.
 
 ## Data audit (D-4, D-13)
 

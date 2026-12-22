@@ -21,7 +21,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import signal
 import subprocess
@@ -35,16 +34,19 @@ if "unpack_bundle" not in globals():
     from compute_runner.runtime import (
         MANIFEST,
         MIB,
-        NVIDIA_SMI,
         Usage,
+        _environ,
         _install_requirements,
+        _meminfo,
         _number,
-        _read,
+        _proc_stat,
+        _process_ids,
         _write_json,
         command_output,
         failure_cause,
         file_digest,
         mark_phase,
+        nvidia_smi,
         own_cgroup,
         read_phases,
         tree_size,
@@ -59,6 +61,10 @@ STARTING_SECONDS = 60
 MARKER = "KGR_RUN_MARKER"
 # Exit status of a command that failed for a passing reason (see __main__).
 TRANSIENT_EXIT = 3
+# Exit status of a helper call whose helper file is gone: the command line that calls the helper
+# checks for the file first (SshProvider._call). Not one the helper gives: Python exits with 1 on an
+# error and 2 when it cannot open a script (own knowledge).
+HELPER_GONE_EXIT = 4
 # The work directory's folder of shared virtual environments (see Environment).
 ENVIRONMENTS = "envs"
 
@@ -83,17 +89,6 @@ def _alive(pid):
     return b"supervise" in _command_line(pid)
 
 
-def _own_processes():
-    """This user's process IDs, apart from this process: other users' cannot be stopped."""
-    for entry in os.listdir("/proc"):
-        if entry.isdigit() and int(entry) != os.getpid():
-            try:
-                if os.stat(f"/proc/{entry}").st_uid == os.getuid():
-                    yield int(entry)
-            except OSError:  # Gone meanwhile.
-                pass
-
-
 def _members(marker, group):
     """Live processes of one run: in its process group, or carrying the marker it inherits.
 
@@ -103,14 +98,12 @@ def _members(marker, group):
     """
     needle = f"{MARKER}={marker}".encode()
     found = []
-    for pid in _own_processes():
+    for pid in _process_ids(own=True):
         try:
-            state, _, pgrp = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[:3]
-            if state != "Z" and (
-                int(pgrp) == group or needle in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            ):
+            state, _, pgrp = _proc_stat(pid)[:3]
+            if state != "Z" and (int(pgrp) == group or needle in _environ(pid)):
                 found.append(pid)
-        except (OSError, ValueError):  # Gone meanwhile.
+        except ValueError:  # Gone meanwhile: no fields to unpack.
             pass
     return found
 
@@ -290,7 +283,7 @@ class Supervisor:
         self.outcome = {"state": "failed", "exit_code": None, "error": None}
         memory, cores = self.settings.get("memory_limit"), self.settings.get("core_limit")
         self.measuring = True
-        self.usage = self._measure(
+        self.usage = self._guarded(
             lambda: Usage(
                 self.root,
                 self._processes,
@@ -319,7 +312,7 @@ class Supervisor:
             self._conclude()
         except Exception as error:  # Recorded rather than lost: nobody is attached to this process.
             self.outcome["error"] = f"{type(error).__name__}: {error}"
-        usage = self._measure(lambda: self.usage.finish()) or {
+        usage = self._guarded(lambda: self.usage.finish()) or {
             "workload_started": workload_started(read_phases(self.root))
         }
         self.outcome.update(cause=self._cause(usage), workload_started=usage["workload_started"])
@@ -328,8 +321,8 @@ class Supervisor:
 
     def _run_steps(self):
         """Run the run's steps, each a child watched until its processes are gone: taking its
-        environment when it has requirements (see _environment), then its workload."""
-        python = self._environment() if self.settings.get("requirements") else sys.executable
+        environment when it has requirements (see _environment_step), then its workload."""
+        python = self._environment_step() if self.settings.get("requirements") else sys.executable
         if python is None or self._cancelled():
             return
         self._step(self._command(python))
@@ -337,12 +330,13 @@ class Supervisor:
 
     def _step(self, command):
         """Start a step in a session of its own, carrying the run's marker, and watch it (see _watch)."""
-        environment = {**os.environ, **self.env, MARKER: self.marker}
-        self.child = subprocess.Popen(command, cwd=self.run, env=environment, start_new_session=True)
+        variables = {**os.environ, **self.env, MARKER: self.marker}
+        self.child = subprocess.Popen(command, cwd=self.run, env=variables, start_new_session=True)
         self._watch()
 
-    def _measure(self, step):
-        """step(), or None once measuring has failed: a run is never stopped or lost for it."""
+    def _guarded(self, step):
+        """step() of measuring the run, or None once measuring has failed: a run is never stopped or
+        lost for it."""
         if not self.measuring:
             return None
         try:
@@ -364,11 +358,11 @@ class Supervisor:
             return "setup"
         return failure_cause(usage, timed_out=self.timed_out, cancelled=self.outcome["state"] == "cancelled")
 
-    def _environment(self):
-        """The interpreter of the shared environment of the run's requirements; None when the run
-        must end instead.
+    def _environment_step(self):
+        """Run the step that prepares the shared environment of the run's requirements, and return
+        its interpreter; None when the run must end instead.
 
-        A child of the run builds or takes it (the helper's environment command), so the run's
+        A child of the run builds or takes it (the helper's prepare_environment command), so the run's
         deadline and a cancel stop it like the workload, and Usage measures it. The run names the
         environment in state.json first, so a cleanup that holds the environment's lock either
         sees the name and keeps it, or removes it before this run takes the lock and builds it again.
@@ -381,7 +375,7 @@ class Supervisor:
         self.record["environment"] = environment.key
         _write_json(self.run / "state.json", self.record)
         arguments = json.dumps({"workdir": workdir, "requirements": requirements})
-        self._step([sys.executable, __file__, "environment", arguments])
+        self._step([sys.executable, __file__, "prepare_environment", arguments])
         if self.child.returncode == 0:
             return environment.python
         if self.outcome["error"] is None and not self._cancelled():
@@ -408,7 +402,7 @@ class Supervisor:
                 self._signal_all(signal.SIGTERM)
             elif stopping is not None and now - stopping >= grace:
                 self._signal_all(signal.SIGKILL)
-            self._measure(lambda: self.usage.tick())
+            self._guarded(lambda: self.usage.tick())
             time.sleep(0.5)
 
     def _must_stop(self, now):
@@ -497,9 +491,9 @@ class Environment:
         _install_requirements(self.requirements, python=self.python)
 
 
-def environment(workdir, requirements):
+def prepare_environment(workdir, requirements):
     """Build the shared environment of a requirements file unless it is ready, and take it: a step
-    of a supervised run (see Supervisor._environment), whose output is the run's log."""
+    of a supervised run (see Supervisor._environment_step), whose output is the run's log."""
     return {"python": Environment(workdir, requirements).interpreter()}
 
 
@@ -591,15 +585,14 @@ def inventory(root):
 def _memory_available():
     """MemAvailable from /proc/meminfo, in bytes: the kernel's estimate of what new work can use
     without swapping, reclaimable page cache included (own knowledge); None when unreadable."""
-    found = re.search(r"^MemAvailable:\s+(\d+) kB", _read("/proc/meminfo"), re.M)
-    return int(found[1]) * 1024 if found else None
+    return _meminfo("MemAvailable")
 
 
 def gpu_use(live):
     """Each GPU nvidia-smi lists: index, name, memory_total and memory_free in bytes, and foreign.
 
     foreign counts the GPU's compute processes that belong to none of the live runs (see runs): those
-    whose environment cannot be read (another user's) or carries none of the runs' markers (the
+    whose environment variables cannot be read (another user's) or carries none of the runs' markers (the
     user's own work outside the runner, a run whose supervisor died, or another work directory's).
     A process that ended since nvidia-smi listed it counts until the next reading. foreign is None
     on every GPU when the processes cannot be listed: unknown. Without nvidia-smi there are no GPUs.
@@ -609,37 +602,27 @@ def gpu_use(live):
     gpu_uuid and pid. So rows that do not parse are skipped, memory that is not a number is None,
     and a process without a readable ID counts as foreign.
     """
-    listed = command_output([*NVIDIA_SMI, "--query-gpu=index,uuid,name,memory.total,memory.free"], 10)
     found = {}  # By UUID, which the compute-apps query names.
-    for line in (listed or "").splitlines():
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) >= 5 and fields[0].isdigit():  # A name may hold commas.
-            total, free = (_number(value) for value in fields[-2:])
-            found[fields[1]] = {
-                "index": int(fields[0]),
-                "name": ", ".join(fields[2:-2]),
+    devices = nvidia_smi("gpu", ("index", "uuid", "name", "memory.total", "memory.free")) or []
+    for index, uuid, name, total, free in devices:
+        if index.isdigit():
+            total, free = _number(total), _number(free)
+            found[uuid] = {
+                "index": int(index),
+                "name": name,
                 "memory_total": None if total is None else int(total * MIB),
                 "memory_free": None if free is None else int(free * MIB),
                 "foreign": 0,
             }
-    apps = command_output([*NVIDIA_SMI, "--query-compute-apps=gpu_uuid,pid"], 10) if found else ""
+    apps = nvidia_smi("compute-apps", ("gpu_uuid", "pid")) if found else []
     markers = {f"{MARKER}={run['marker']}".encode() for run in live.values() if run.get("marker")}
-    for line in (apps or "").splitlines():
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) >= 2 and fields[0] in found and not markers & _environment(fields[1]):
-            found[fields[0]]["foreign"] += 1
+    for uuid, pid in apps or []:
+        if uuid in found and not markers & _environ(pid):
+            found[uuid]["foreign"] += 1
     if apps is None:
         for gpu in found.values():
             gpu["foreign"] = None
     return list(found.values())
-
-
-def _environment(pid):
-    """A process's environment entries, such as b"NAME=value"; none when it cannot be read."""
-    try:
-        return set(Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0"))
-    except (OSError, ValueError):
-        return set()
 
 
 def _live_runs(root):
@@ -705,12 +688,13 @@ def artifacts(root):
         parent = Path(root) / folder
         entries = sorted(parent.iterdir()) if parent.is_dir() else []
         found[kind] = [
-            _measure(path, kind) for path in entries if path.is_dir() and not path.name.startswith(".")
+            _artifact_entry(path, kind) for path in entries if path.is_dir() and not path.name.startswith(".")
         ]
     return found
 
 
-def _measure(path, kind):
+def _artifact_entry(path, kind):
+    """One artifact as artifacts lists it: its name, size in bytes and latest change."""
     size, latest = tree_size(path)
     used = path.with_name(path.name + ".used")
     if kind == "environment" and used.is_file():
@@ -756,7 +740,7 @@ def prune_helpers(current):
     version stays until a later upload of a new version finds it unused.
     """
     current = Path(current)
-    running = [_command_line(pid) for pid in _own_processes()]
+    running = [_command_line(pid) for pid in _process_ids(own=True)]
     removed = []
     for path in sorted(current.parent.glob("kgr_helper_*.py")):
         if path != current and not any(path.name.encode() in line for line in running):
@@ -789,7 +773,7 @@ COMMANDS = {
     "prune_helpers": prune_helpers,
     "start": start,
     "supervise": supervise,
-    "environment": environment,
+    "prepare_environment": prepare_environment,
     "status": status,
     "cancel": cancel,
     "runs": runs,
@@ -809,5 +793,5 @@ if __name__ == "__main__":
             raise
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         sys.exit(TRANSIENT_EXIT)
-    if sys.argv[1] not in {"supervise", "environment"}:  # Their output is the run's log.
+    if sys.argv[1] not in {"supervise", "prepare_environment"}:  # Their output is the run's log.
         print(json.dumps(result))

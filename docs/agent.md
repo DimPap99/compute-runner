@@ -54,7 +54,7 @@ A retry of several jobs, or of a batch's jobs in the given states, queues them a
 
 ## Accounts
 
-`agent accounts` reads local state only. It returns `failover`, `placement` (`preference`, or `estimate` when the worker places jobs that are not pinned by their estimates; see [Operations](operations.md#placement)), `default`, and for each account in preference order: `id`, `provider`, `cpu` and `gpu` (`used`, `limit`, and `free`: slots a new job could take now, null while the account's runs are unknown), `gpu_quota_limited` (false on SSH machines, which have no GPU time limit), `gpu_quota_seconds` and `checked_age_seconds` from the worker's last check (null when not checked yet), `gpu_refresh_at` (when Kaggle restores GPU time) and `devices` (an SSH machine's GPU models) when known, and `error` when that check failed. `used` counts this queue's runs and other runs the worker discovered; `free` applies the worker's own admission rule. `totals` adds up `cpu` and `gpu` and `gpu_quota_seconds` over every account; `complete` is false while some account is unknown, so the sums are lower bounds.
+`agent accounts` reads local state only. It returns `failover`, `placement` (`preference`, or `estimate` when the worker places jobs that are not pinned by their estimates; see [Operations](operations.md#placement)), `default`, and for each account in preference order: `id`, `provider`, `cpu` and `gpu` (`used`, `limit`, and `free`: slots a new job could take now, null while the account's runs are unknown), `gpu_quota_limited` (false on SSH machines, which have no GPU time limit), `gpu_quota_seconds` and `checked_age_seconds` from the worker's last check (null when not checked yet), `gpu_refresh_at` (when Kaggle restores GPU time) and `devices` (an SSH machine's GPU models) when known, and `error` when that check failed. `used` counts this queue's runs, other runs the worker discovered, and on an SSH machine GPUs that other processes use; `free` is `limit` less `used`, as the worker counts slots before a launch, and 0 GPU slots once GPU time is spent. A job can still wait while a slot is free: on a [shared machine](ssh.md#shared-machines) for memory or GPU memory, and with `placement: estimate` for a slot where it should finish sooner. `totals` adds up `cpu` and `gpu` and `gpu_quota_seconds` over every account; `complete` is false while some account is unknown, so the sums are lower bounds.
 
 `agent running` lists the runs holding each account's slots: this queue's jobs (`job_id`, `name`, `state`, `elapsed_seconds`, `url`), then runs started elsewhere, which have no `job_id`. `--resource cpu` or `gpu` keeps runs holding that pool, and a discovered run of unknown resource holds both. `discovery` gives each account's check age and error.
 
@@ -232,9 +232,11 @@ Agent methods return JSON-compatible dictionaries and raise Python exceptions on
 Agents that speak MCP, such as Claude Code, can call the same operations as typed tools instead of composing shell commands (D-12). `compute-runner mcp` serves them on standard input and output. It needs the `mcp` extra; without it the command says how to install it.
 
 ```bash
-~/compute-runner/.venv/bin/pip install 'compute-runner[mcp]'   # the extra's packages, beside the lock file's
-claude mcp add --transport stdio compute-runner -- compute-runner mcp
+~/compute-runner/.venv/bin/pip install -r ~/compute-runner/requirements.lock   # lists the mcp extra's packages
+claude mcp add --transport stdio --scope user compute-runner -- ~/compute-runner/.venv/bin/compute-runner mcp
 ```
+
+`--scope user` makes the tools available in every project of yours, as the skill is; without it Claude Code loads the server only in the folder where you added it (Claude Code documentation, "MCP installation scopes").
 
 Give the full path of `compute-runner` if the client does not find it on PATH; `--state-dir` and `--config-dir` go before `mcp`. Each tool calls the agent method of its name and answers the JSON that `compute-runner agent` prints. Every call reads the configuration again, so an account added during a session is seen at once. An error that the command would print as `error` comes back as a tool error with the same message.
 

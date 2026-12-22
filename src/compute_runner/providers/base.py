@@ -21,13 +21,49 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..models import Account, JobRecord, JobSpec
     from ..results import OutputSink
+
+
+@dataclass(frozen=True)
+class GpuUse:
+    """One GPU the account's runs may use, as the SSH helper read it (D-8): its index and name, its
+    total and free memory in bytes, foreign (how many other processes use it) and ours (a run of
+    this runner holds it). None where that is unknown."""
+
+    index: int
+    name: str | None = None
+    memory_total: int | None = None
+    memory_free: int | None = None
+    foreign: int | None = None
+    ours: bool = False
+
+    @classmethod
+    def from_json(cls, value: dict) -> GpuUse:
+        """A GPU as the helper's JSON or a saved discovery lists it; keys it lacks are unknown."""
+        names = {item.name for item in fields(cls)}
+        return cls(**{name: item for name, item in value.items() if name in names})
+
+    @property
+    def busy(self) -> bool:
+        """Other processes use it while no run of this runner holds it. Unknown processes (foreign
+        None) count as none, as before D-8."""
+        return not self.ours and bool(self.foreign)
+
+    @property
+    def free(self) -> bool:
+        """Neither a run of this runner nor, as far as is known, another process uses it."""
+        return not (self.ours or self.foreign)
+
+    def most_free_first(self) -> tuple[int, int]:
+        """Sort key in the order a new run gets free GPUs: the most free memory first (unknown
+        counts as none), then the lowest index."""
+        return -(self.memory_free or 0), self.index
 
 
 @dataclass
@@ -46,16 +82,14 @@ class Inventory:
     devices: list[str] = field(default_factory=list)
     # Memory new work can use on the machine, in bytes, where the provider can tell (D-8).
     memory_available: int | None = None
-    # Each GPU the account's runs may use, where the provider can tell (D-8): index, name, memory_total
-    # and memory_free in bytes, foreign (how many other processes use it; None: unknown) and ours (a
-    # run of this runner holds it). A new run gets a free one with the most free memory.
-    gpus: list[dict] = field(default_factory=list)
+    # Each GPU the account's runs may use, where the provider can tell (D-8). A new run gets a free
+    # one, the first by GpuUse.most_free_first.
+    gpus: list[GpuUse] = field(default_factory=list)
 
 
-def busy_gpus(gpus: list[dict]) -> int:
-    """How many of these GPUs (as Inventory.gpus) other processes use while no run of this runner holds
-    them (D-8). One whose processes are unknown (foreign None) counts as free, as before D-8."""
-    return sum(1 for gpu in gpus if not gpu.get("ours") and gpu.get("foreign"))
+def busy_gpus(gpus: list[GpuUse]) -> int:
+    """How many of these GPUs other processes use while no run of this runner holds them (GpuUse.busy)."""
+    return sum(gpu.busy for gpu in gpus)
 
 
 def other_processes(busy: int, total: int) -> str:
@@ -100,28 +134,29 @@ class Provider(ABC):
     @staticmethod
     def bundled_inputs(job: JobRecord) -> list[tuple[str, dict]]:
         """(alias, bundle) for inputs that travel as bundles: local inputs, then dataset copies."""
-        return [*job.snapshot["inputs"].items(), *job.transfers.items()]
+        bundles = job.bundles().items()
+        return [(key.removeprefix("input:"), bundle) for key, bundle in bundles if key != "source"]
 
     def bundles_for(self, job: JobRecord) -> dict[str, dict]:
-        """Local bundles to make available before launch, by upload key: inputs, and a project's source."""
-        bundles = {"input:" + alias: bundle for alias, bundle in job.snapshot["inputs"].items()}
-        if not job.snapshot["single_file"]:
-            bundles["source"] = job.snapshot["source"]
-        return bundles
+        """Local bundles to make available before launch, by upload key: inputs, and a project's
+        source. Dataset copies are made available as their datasets are attached (see
+        worker.datasets)."""
+        return job.bundles(uploads=True, copies=False)
 
     def inventory(self) -> Inventory:
         """The runs holding the account's slots and its GPU time, read now."""
         return self._inventory(self.active_runs())
 
-    def _inventory(self, runs: dict[str, str], **machine) -> Inventory:
+    def _inventory(self, runs: dict[str, str], *, gpus: list[dict] = (), **machine) -> Inventory:
         """An Inventory of runs ({ref: cpu|gpu|unknown}) with the account's GPU time, and what an adapter
-        read of the machine (Inventory's other fields)."""
+        read of the machine (Inventory's other fields; gpus as JSON, see GpuUse.from_json)."""
         quota = self.quota()
         gpu = quota.get("gpu")
         return Inventory(
             {ref.lower(): kind for ref, kind in runs.items()},
             gpu["available_seconds"] if gpu else 0,
             quota.get("refresh_at"),
+            gpus=[GpuUse.from_json(found) for found in gpus],
             **machine,
         )
 
@@ -181,8 +216,8 @@ class Provider(ABC):
         """
 
     @abstractmethod
-    def submit(self, job: JobRecord) -> dict:
-        """Launch the staged job.attempts[-1]; may return {"version": n}.
+    def submit(self, job: JobRecord) -> None:
+        """Launch the staged job.attempts[-1].
 
         Raise RemoteError. definitive=True asserts that nothing was launched.
         """

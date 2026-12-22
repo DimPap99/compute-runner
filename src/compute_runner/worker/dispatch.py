@@ -15,7 +15,7 @@ from ..models import ACTIVE, PENDING, JobRecord, Pool
 from .capacity import Capacity, Discoverer, queued_behind_admission, waiting_for_capacity
 from .context import Component
 from .datasets import DatasetAccess
-from .placement import Placed, Placement
+from .placement import Copies, Placed, Placement
 from .preparation import Preparer
 from .submission import Submitter
 
@@ -39,10 +39,14 @@ class Wait:
 class Cycle:
     """What one dispatch pass learned: why each (account, pool) waits, and which accounts could start work.
 
-    Its one Estimator, which reads the history once, serves placement and admission alike.
+    Its one Estimator, which reads the history once, serves placement and admission alike. So does
+    its one Capacity, which reads this queue's active jobs once and counts each run the pass
+    launches as it launches it (Capacity.track); its discoveries are the Discoverer's own, which
+    refreshes keep current.
     """
 
     estimator: Estimator
+    capacity: Capacity
     waiting: dict[tuple[str, Pool], Wait] = field(default_factory=dict)
     targets: dict[tuple[str, Pool], bool] = field(default_factory=dict)
 
@@ -67,7 +71,10 @@ class Dispatcher(Component):
         self.placement = Placement(context, datasets=datasets)
 
     def dispatch(self, pending: list[JobRecord]) -> None:
-        cycle = Cycle(Estimator(self.store, self.config))
+        cycle = Cycle(
+            Estimator(self.history, self.config),
+            Capacity(self.config, self.discoverer.found, self.store.list(ACTIVE)),
+        )
         now = time.time()
         placed = self._map(pending, cycle, now) if self.config.placement == "estimate" else {}
         configured = {account.id for account in self.config.accounts}
@@ -92,7 +99,7 @@ class Dispatcher(Component):
         """Placement's choice for the jobs it may move, over every account's latest discovery."""
         for account in self.config.accounts:
             self.discoverer.refresh(account.id)
-        return self.placement.map(pending, self._capacity(), cycle.estimator, now)
+        return self.placement.map(pending, cycle.capacity, cycle.estimator, now)
 
     def _start_placed(self, job: JobRecord, placed: Placed, cycle: Cycle, now: float) -> None:
         """Start a job on the slot placement chose when that slot is free now, moving the job there if
@@ -109,7 +116,7 @@ class Dispatcher(Component):
         elif wait and wait.account_unavailable:
             reason = wait.reason
         else:
-            reason = self.obstacle(*key, reserve=True) or self._admission(job, key, cycle)
+            reason = self.obstacle(*key, cycle, reserve=True) or self._admission(job, key, cycle)
         if reason:
             self._hold(job, reason)
             return
@@ -139,7 +146,7 @@ class Dispatcher(Component):
             # Queued jobs back off only after the provider rejected a launch for capacity or quota.
             cycle.waiting.setdefault(key, Wait(waiting_for_capacity(*key), True))
             return Wait(job.wait_reason or cycle.waiting[key].reason, True)
-        if key not in cycle.waiting and (reason := self.obstacle(*key)):
+        if key not in cycle.waiting and (reason := self.obstacle(*key, cycle)):
             cycle.waiting[key] = Wait(reason, True)
         if key in cycle.waiting:
             return cycle.waiting[key]
@@ -153,7 +160,7 @@ class Dispatcher(Component):
         keeps its order and a large job is not starved by smaller ones behind it that fit (own
         reasoning). They may fail over, but only to an account that admits them (see _alternative).
         """
-        reason = self._capacity().admission(job, key[0], cycle.estimator)
+        reason = cycle.capacity.admission(job, key[0], cycle.estimator)
         if reason:
             cycle.waiting[key] = Wait(queued_behind_admission(key[0]), True)
         return reason
@@ -184,15 +191,15 @@ class Dispatcher(Component):
         # Recheck occupancy and admission after uploads; external changes can still race; the provider is
         # authoritative. A job refused here waits, preparing, until its account takes it.
         refreshed = self.discoverer.refresh(job.account)
-        if refreshed.error or self._capacity().full(*key) or self._admission(job, key, cycle):
+        if refreshed.error or cycle.capacity.full(*key) or self._admission(job, key, cycle):
             return
-        if not self.submitter.submit(job):
+        launched = self.submitter.submit(job)
+        # Its run holds a slot from now, and counts in admission as a run since the reading (D-8).
+        cycle.capacity.track(self.store.get(job.id))
+        if not launched:
             cycle.waiting.setdefault(key, Wait(waiting_for_capacity(*key), True))
 
-    def _capacity(self) -> Capacity:
-        return Capacity(self.config, self.discoverer.found, self.store.list(ACTIVE))
-
-    def obstacle(self, account: str, pool: Pool, *, reserve: bool = False) -> str | None:
+    def obstacle(self, account: str, pool: Pool, cycle: Cycle, *, reserve: bool = False) -> str | None:
         """Why no new run can start on the account now; None if one can.
 
         reserve counts jobs already preparing there, which take the next slots.
@@ -200,7 +207,7 @@ class Dispatcher(Component):
         self.discoverer.refresh(account)
         preparing = self.store.list({"preparing"}) if reserve else []
         reserved = sum(job.account == account and job.pool == pool for job in preparing)
-        return self._capacity().obstacle(account, pool, reserved=reserved)
+        return cycle.capacity.obstacle(account, pool, reserved=reserved)
 
     def _alternative(self, job: JobRecord, cycle: Cycle) -> tuple[str | None, bool]:
         """The first other account, in preference order, that can start the job now: (account, copy).
@@ -212,27 +219,27 @@ class Dispatcher(Component):
         cycle.targets caches each account's availability for this cycle. Work already preparing
         there counts, so a burst moves no more jobs than an account can start. The account's machine
         must also admit the job (Capacity.admission), so a job never moves to one that lacks the
-        memory it waits for. Which accounts the job can reach at all is Placement.reach's rule.
+        memory it waits for. Which accounts the job can reach at all is Placement.copies's rule.
         """
         fallback = None
         for account in self.config.accounts:
-            if account.id == job.account or not self._available(account.id, job.pool, cycle.targets):
+            if account.id == job.account or not self._available(account.id, job.pool, cycle):
                 continue
-            if self._capacity().admission(job, account.id, cycle.estimator):
+            if cycle.capacity.admission(job, account.id, cycle.estimator):
                 continue
-            copy = self.placement.reach(job, account.id)
-            if copy is False:
+            copies = self.placement.copies(job, account.id)
+            if copies is Copies.NOT_NEEDED:
                 return account.id, False
-            if copy and fallback is None:
+            if copies is Copies.NEEDED and fallback is None:
                 fallback = account.id
         return fallback, fallback is not None
 
-    def _available(self, account: str, pool: Pool, targets: dict) -> bool:
+    def _available(self, account: str, pool: Pool, cycle: Cycle) -> bool:
         """Whether the account could start a run of the pool now."""
         key = (account, pool)
-        if key not in targets:
-            targets[key] = self.obstacle(account, pool, reserve=True) is None
-        return targets[key]
+        if key not in cycle.targets:
+            cycle.targets[key] = self.obstacle(account, pool, cycle, reserve=True) is None
+        return cycle.targets[key]
 
     def _hold(self, job: JobRecord, reason: str, suggested: str | None = None, copy: bool = False) -> None:
         """Keep a pending job waiting, with a visible reason and an account that could start it now."""

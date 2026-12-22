@@ -1,10 +1,13 @@
 import hashlib
 import json
+import time
+import uuid
 from pathlib import Path
 
 import pytest
 
 from compute_runner import Account, Client, Config, JobSpec
+from compute_runner.models import Attempt, JobRecord
 from compute_runner.providers import RemoteError
 from compute_runner.providers.kaggle import STATES, KaggleProvider
 from compute_runner.store import atomic_write
@@ -68,7 +71,7 @@ class FakeProvider(KaggleProvider):
         self.remote[metadata["id"]] = dict(state="QUEUED", error=None)
         if self.on_push:
             self.on_push()
-        return dict(ref=metadata["id"], version=1)
+        return metadata["id"]
 
     def status(self, ref):
         """Tests set Kaggle's raw states in remote, and may add the cause and workload_started of SSH."""
@@ -106,6 +109,19 @@ class FakeProvider(KaggleProvider):
     def live_log(self, ref):
         self.live_calls += 1
         return self.live_text
+
+
+class Machine(FakeProvider):
+    """A fake account whose discovery also reads its machine (D-8): available memory, and GPUs as
+    the SSH helper's JSON lists them (see GpuUse)."""
+
+    def __init__(self, state_dir, user="tester"):
+        super().__init__(state_dir, user)
+        self.memory_available = None
+        self.gpus = []
+
+    def inventory(self):
+        return self._inventory(self.active_runs(), memory_available=self.memory_available, gpus=self.gpus)
 
 
 def make_config(tmp_path, *users, **options):
@@ -150,6 +166,57 @@ def staged_launcher(backend, job):
 
 def due(client, job_id):
     client.store.update(job_id, next_action_at=0, download_retry_at=0)
+
+
+def workload_job(account, *, name="train", params=None, source="src", size=1, gpu=False, **record):
+    """An unsaved JobRecord of a single-file workload on account, whose source bundle has digest
+    source and size bytes; record sets its other fields."""
+    return JobRecord(
+        id=uuid.uuid4().hex,
+        spec=JobSpec(source=Path("/work/train.py"), name=name, params=params or {}, gpu=gpu),
+        snapshot={"source": {"digest": source, "bytes": size}, "inputs": {}, "single_file": True},
+        account=account,
+        result_dir=Path("/results"),
+        **record,
+    )
+
+
+def record_run(
+    history,
+    account,
+    seconds,
+    *,
+    setup=None,
+    delay=None,
+    memory=None,
+    gpu_memory=None,
+    machine=None,
+    final=True,
+    **workload,
+) -> JobRecord:
+    """Record one run of a workload_job on account as the worker does when its usage arrives, in
+    history (a UsageHistory), and return its job.
+
+    Its workload phase took seconds and its install phase setup; the provider started it delay
+    seconds after accepting it; it peaked at memory bytes, and at gpu_memory bytes on one GPU;
+    machine is its machine's profile. None leaves a figure out. workload sets the job's fields,
+    such as name or state (succeeded unless given).
+    """
+    accepted = time.time()
+    running = None if delay is None else accepted + delay
+    attempt = Attempt(number=1, account=account, ref="run", accepted_at=accepted, running_at=running)
+    finished = workload_job(account, attempts=[attempt], **{"state": "succeeded"} | workload)
+    phases = {"workload": seconds, "install": setup}
+    usage = {
+        "final": final,
+        "phases": {phase: value for phase, value in phases.items() if value is not None},
+        "memory_peak_bytes": memory,
+        "gpus": [{"index": 0, "memory_peak_bytes": gpu_memory}] if gpu_memory else [],
+    }
+    if machine:
+        usage["machine"] = machine
+    history.record_usage(finished, 1, usage)
+    return finished
 
 
 def checkpoints(backend, digest=None, step=10):

@@ -24,7 +24,7 @@ python3.12 -m venv .venv          # any Python 3.12 or newer; plain python3 may 
 source .venv/bin/activate
 ```
 
-`compute-runner` is the command; `kgr` remains an alias for existing scripts. Python callers import `compute_runner`. The lock file includes `paramiko` for SSH machines; other installations add it with `pip install 'compute-runner[ssh]'`.
+`compute-runner` is the command; `kgr` remains an alias for existing scripts. Python callers import `compute_runner`. The lock file includes `paramiko` for SSH machines and `mcp` for the [MCP server](docs/agent.md#mcp-server); other installations add them with `pip install 'compute-runner[ssh]'` and `pip install 'compute-runner[mcp]'`.
 
 ## Connect an account
 
@@ -84,5 +84,5 @@ Any agent that can run shell commands can drive `compute-runner agent`, which pr
 - On Kaggle, cancelling a running job needs the session ID the runner prints at startup; a job still queued on Kaggle is cancelled by deleting its launch notebook.
 - Only aliased dataset inputs can be copied between accounts.
 - SSH machines run jobs as your login, isolated only by a folder and virtual environment per run, and cannot block network access.
-- Custom containers, automatic offline dependency installation, and HTTP or MCP servers are not included.
+- Custom containers, automatic offline dependency installation, and an HTTP server are not included. The MCP server speaks over standard input and output only.
 - Job completion does not automatically resume an LLM conversation.

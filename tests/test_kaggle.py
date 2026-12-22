@@ -273,7 +273,7 @@ def test_push_normalizes_versioned_reference(tmp_path):
         ),
         parse_kernel_string=lambda ref: ("tester", "job", "3"),
     )
-    assert backend.push(tmp_path, timeout_seconds=60) == {"ref": "tester/job", "version": 3}
+    assert backend.push(tmp_path, timeout_seconds=60) == "tester/job"
 
 
 def test_dataset_missing_403_reconciles_owned_inventory(tmp_path):
@@ -582,7 +582,7 @@ def test_d13_a_kaggle_attempt_folder_holds_only_what_the_push_reads(setup):
         parse_kernel_string=lambda ref: (*ref.split("/"), None),
     )
     # The adapter's own push, which the simulated account replaces.
-    assert KaggleProvider.push(backend, folder, timeout_seconds=60)["ref"] == "tester/job"
+    assert KaggleProvider.push(backend, folder, timeout_seconds=60) == "tester/job"
     assert sorted(path.name for path in folder.iterdir()) == ["kernel-metadata.json", "workload.py"]
 
 
@@ -602,7 +602,7 @@ def test_live_save_response_reference_forms(tmp_path, ref):
         ),
         parse_kernel_string=lambda ref: (*ref.split("/"), None),
     )
-    assert backend.push(tmp_path, timeout_seconds=180) == {"ref": "tester/job", "version": 1}
+    assert backend.push(tmp_path, timeout_seconds=180) == "tester/job"
 
 
 def test_http_quota_error_remains_retryable_not_auth_failure():

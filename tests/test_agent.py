@@ -2,23 +2,21 @@ import json
 import os
 import sqlite3
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
 import pytest
-from test_admission import Machine
 from typer.testing import CliRunner
 
 from compute_runner import Account, AgentClient, Client, Config, JobSpec
 from compute_runner.cli import app
-from compute_runner.models import Attempt, JobRecord, SshSettings
+from compute_runner.models import SshSettings
 from compute_runner.providers import RemoteError
 from compute_runner.store import Store
 from compute_runner.worker import Discovery, DiscoveryFile
 
-from conftest import FakeProvider, due
+from conftest import FakeProvider, Machine, due, record_run
 
 GIB = 2**30
 # Lines in each fake run log: more than any tail the log tests ask for.
@@ -547,20 +545,6 @@ def test_d12_a_batch_is_named_once_per_response_and_its_jobs_by_position(setup):
     assert changed["batch_id"] == second.id and "batch_id" not in changed["jobs"][0]
 
 
-def measured(store, account, machine):
-    """Record a run on account whose usage carries machine as its profile."""
-    finished = JobRecord(
-        id=uuid.uuid4().hex,
-        spec=JobSpec(source=Path("/work/train.py"), name="train"),
-        snapshot={"source": {"digest": "earlier", "bytes": 1}, "inputs": {}, "single_file": True},
-        account=account,
-        result_dir=Path("/results"),
-        state="succeeded",
-        attempts=[Attempt(number=1, account=account, ref="run")],
-    )
-    store.record_usage(finished, 1, {"final": True, "phases": {"workload": 1.0}, "machine": machine})
-
-
 def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tmp_path, monkeypatch):
     monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     ssh = [
@@ -590,8 +574,9 @@ def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tm
     )
     # The machine itself, then a run's view that a job's limits shrank, on the same CPU.
     machine = dict(cpu_model="Xeon", cores=32, memory_bytes=64 * GIB, python="3.11.4")
-    measured(client.store, "ssh:lab", machine)
-    measured(client.store, "ssh:lab", machine | dict(cores=4.0, memory_bytes=8 * GIB, python="3.12.3"))
+    shrunk = machine | dict(cores=4.0, memory_bytes=8 * GIB, python="3.12.3")
+    for profile in (machine, shrunk):
+        record_run(client.history, "ssh:lab", 1.0, machine=profile)
     found = client.agent().machines()
     assert [entry["account"] for entry in found["machines"]] == ["ssh:lab", "ssh:down", "ssh:new"]
     first, failed, unread = found["machines"]

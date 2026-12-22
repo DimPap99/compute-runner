@@ -1,7 +1,7 @@
 """Expected run time, setup, upload and peak memory of a job on an account, from earlier runs (D-5).
 
 The history is the usage rows of runs of the job's pool that succeeded with a final usage record
-(store.HISTORY). Runs are grouped into categories of similar jobs, as Smith98 groups them by
+(history.HISTORY). Runs are grouped into categories of similar jobs, as Smith98 groups them by
 templates (PDF pp. 2-3); the category with the narrowest interval gives the estimate (PDF p. 3).
 """
 
@@ -13,7 +13,8 @@ from functools import cache, partial
 from itertools import permutations
 from statistics import fmean, median, stdev
 
-from .store import params_key
+from .history import UsageHistory, params_key
+from .models import JobRecord
 
 # The newest runs a category uses: Smith98 (PDF p. 4) bounds the history to recent events but
 # reports no length that works, so 20 is D-5's choice. Setup times and upload rates use as many.
@@ -104,16 +105,6 @@ def _linked(pairs) -> list[set[str]]:
     return groups
 
 
-def _bundles(job) -> list[tuple[str | None, int]]:
-    """The bundles a job uploads to its account, as (digest, bytes): its inputs, its dataset copies
-    (a preview has none yet) and its source unless it is a single file (see Provider.bundles_for).
-    A preview's bundles are not snapshotted yet, so their digest is None."""
-    found = [*job.snapshot["inputs"].values(), *getattr(job, "transfers", {}).values()]
-    if not job.snapshot["single_file"]:
-        found.append(job.snapshot["source"])
-    return [(bundle["digest"], bundle["bytes"]) for bundle in found]
-
-
 def _peak(rows, key) -> int | None:
     """The largest figure of the rows, not the mean, and unscaled: running out of memory ends a run,
     while an overestimate only delays it (D-5, own reasoning)."""
@@ -124,19 +115,19 @@ class Estimator:
     """Estimates from the usage history (D-5). Make one per dispatch cycle or per request: it reads
     the history it needs once and caches it."""
 
-    def __init__(self, store, config):
+    def __init__(self, history: UsageHistory, config):
         self.accounts = {account.id for account in config.accounts}
-        self._history = cache(store.history)
-        self._group_means = cache(store.group_means)
-        self._setup_times = cache(partial(store.setup_times, recent=RECENT))
-        self._rates = cache(partial(store.upload_rates, recent=RECENT))
-        self._uploaded = cache(store.uploaded)
+        self._runs = cache(history.runs)
+        self._group_means = cache(history.group_means)
+        self._setup_times = cache(partial(history.setup_times, recent=RECENT))
+        self._rates = cache(partial(history.upload_rates, recent=RECENT))
+        self._uploaded = cache(history.uploaded)
         self._factors = cache(self._read_factors)
 
-    def estimate(self, job, account: str) -> Estimate | None:
+    def estimate(self, job: JobRecord, account: str) -> Estimate | None:
         """The job's figures on the account; None when no category has MIN_RUNS runs.
 
-        job is a JobRecord, or anything with the same spec, snapshot and pool (a preview).
+        job may be a draft that is not queued (Client.draft), whose bundles have no digest yet.
         """
         run = self._run(job, account)
         if run is None:
@@ -173,7 +164,7 @@ class Estimator:
             "source": job.snapshot["source"]["digest"],
             "account": account,
         }
-        rows = self._history(job.spec.name, job.pool)
+        rows = self._runs(job.spec.name, job.pool)
         best = None
         for category, keys in CATEGORIES:
             chosen = [row for row in rows if all(row[key] == want[key] for key in keys)][:RECENT]
@@ -211,11 +202,12 @@ class Estimator:
         the account, not to the workload; installs, which do depend on it, are averaged in too)."""
         return sum(mean for mean in self._setup_times(pool).get(account, ()) if mean is not None)
 
-    def _upload(self, job, account: str) -> float:
-        """Seconds to upload the job's bundles that the account does not hold yet, at its upload rate."""
-        bundles = _bundles(job)
-        held = self._uploaded(account, frozenset(digest for digest, _ in bundles if digest))
-        size = sum(size for digest, size in bundles if digest is None or digest not in held)
+    def _upload(self, job: JobRecord, account: str) -> float:
+        """Seconds to upload the job's bundles that the account does not hold yet, at its upload rate.
+        A bundle without a digest (a draft's) is not held anywhere."""
+        bundles = job.bundles(uploads=True).values()
+        held = self._uploaded(account, frozenset(bundle["digest"] for bundle in bundles if bundle["digest"]))
+        size = sum(bundle["bytes"] for bundle in bundles if bundle["digest"] not in held)
         rate = self._rate(account)
         return size / rate if size and rate else 0.0
 

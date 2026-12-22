@@ -355,7 +355,7 @@ def account_add(
     config = save_settings(ctx, accounts=lambda saved: [a.model_dump() for a in placed(saved)[1]])
     result["accounts"] = [a.id for a in config.accounts]
     if trust_new_host:
-        result.update(connect(config.account(account.id), config).trust_host())
+        result.update(connect(config.account(account.id), config).connection.trust_host())
     output(ctx).emit(result)
 
 

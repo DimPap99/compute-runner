@@ -488,6 +488,25 @@ class JobRecord(Model):
             if (reference := input_reference(self.spec.inputs.get(alias))) and reference[0] == "job"
         }
 
+    def bundles(self, *, uploads: bool = False, copies: bool = True) -> dict[str, dict]:
+        """The local bundles it uses, by upload key: "input:ALIAS" for its local inputs and, with
+        copies, for its dataset copies (transfers), then "source".
+
+        uploads keeps those that travel to its account as bundles: a single file's source travels
+        inside the launch package instead (see launch.launch_config).
+        """
+        found = {"input:" + alias: bundle for alias, bundle in self.snapshot["inputs"].items()}
+        if copies:
+            found |= {"input:" + alias: bundle for alias, bundle in self.transfers.items()}
+        if not (uploads and self.snapshot["single_file"]):
+            found["source"] = self.snapshot["source"]
+        return found
+
+    @property
+    def lost_attempts(self) -> int:
+        """How many of its runs were lost before their workload started (see worker.polling)."""
+        return sum(attempt.state == "lost" for attempt in self.attempts)
+
     @property
     def outstanding(self) -> bool:
         """Its latest attempt may still run remotely, so it holds a slot on that attempt's account."""

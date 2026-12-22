@@ -1,14 +1,14 @@
 """SSH accounts: the adapter runs for real, with its commands and SFTP served by this machine.
 
-LocalSsh keeps everything the adapter does (uploads, the helper, detached supervisors, downloads)
-and only replaces the transport, so these tests need no SSH server. test_real_ssh.py runs the same
-flows against real OpenSSH servers in throwaway containers (D-14), where a container engine is usable.
+LocalSsh (fake_ssh.py) keeps everything the adapter does (uploads, the helper, detached
+supervisors, downloads) and only replaces its connection, so these tests need no SSH server.
+test_real_ssh.py runs the same flows against real OpenSSH servers in throwaway containers (D-14),
+where a container engine is usable.
 """
 
 import importlib.util
 import json
 import os
-import shutil
 import signal
 import stat
 import subprocess
@@ -17,131 +17,29 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import fake_ssh
 import pytest
+from fake_ssh import LocalSftp, LocalSsh, running, settle, ssh_account
 from typer.testing import CliRunner
 
-from compute_runner import Account, Client, Config, JobSpec
+from compute_runner import Account, Client, JobSpec
 from compute_runner.bundle import snapshot_bundle
 from compute_runner.cli import app
 from compute_runner.credentials import account_secrets, credentials_path, login_secrets
 from compute_runner.models import SshSettings, input_reference
 from compute_runner.providers import Artifact, RemoteError, ssh_remote
-from compute_runner.providers.ssh import HELPER, SshProvider
+from compute_runner.providers.ssh import HELPER, SshConnection, SshProvider
 from compute_runner.runtime import __file__ as RUNTIME
+from compute_runner.runtime import mark_phase
 
-from conftest import FakeProvider, due
+from conftest import due
 
-
-class LocalSftp:
-    """The SFTP calls the adapter makes, on the local filesystem."""
-
-    def __init__(self, home):
-        self.home = home
-
-    def normalize(self, path):
-        return str(self.home)
-
-    def stat(self, path):
-        return os.stat(path)
-
-    def lstat(self, path):
-        return os.lstat(path)
-
-    def mkdir(self, path, mode=0o777):
-        os.mkdir(path, mode)
-
-    def open(self, path, mode="r"):
-        stream = open(path, mode)
-        stream.prefetch = lambda: None
-        stream.set_pipelined = lambda pipelined=True: None
-        stream.stat = lambda: os.fstat(stream.fileno())
-        return stream
-
-    def put(self, local, remote, confirm=True):
-        shutil.copyfile(local, remote)
-
-    def get(self, remote, local):
-        shutil.copyfile(remote, local)
-
-    def posix_rename(self, source, target):
-        os.replace(source, target)
-
-    def listdir_attr(self, path):
-        return [
-            SimpleNamespace(filename=name, st_mode=os.lstat(os.path.join(path, name)).st_mode)
-            for name in sorted(os.listdir(path))
-        ]
-
-    def close(self):
-        pass
-
-
-class LocalSsh(SshProvider):
-    def _exec(self, command, *, timeout=600):
-        result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout)
-        return result.returncode, result.stdout, result.stderr
-
-    def _sftp(self):
-        return LocalSftp(self.home)
-
-
-def ssh_account(**changes):
-    settings = SshSettings(host="lab.example", username="me", python=sys.executable)
-    return Account(provider="ssh", user="lab", ssh=settings, **changes)
-
-
-@pytest.fixture
-def lab(tmp_path, monkeypatch):
-    """An SSH account whose machine is a folder here; kaggle:tester is also connected."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
-    config = Config(
-        accounts=[ssh_account(gpu_limit=2), Account(user="tester")],
-        state_dir=tmp_path / "state",
-        poll_seconds=1,
-        retry_seconds=1,
-        reconcile_seconds=1,
-    )
-    machine = LocalSsh(config.accounts[0], config.state_dir)
-    machine.home = tmp_path / "home"
-    machine.home.mkdir()
-    kaggle = FakeProvider(config.state_dir)
-    client = Client(config=config, providers={"ssh:lab": machine, "kaggle:tester": kaggle})
-    project = tmp_path / "project"
-    project.mkdir()
-    return SimpleNamespace(client=client, machine=machine, kaggle=kaggle, project=project, tmp=tmp_path)
-
-
-DONE = {"complete", "error", "disabled"}
-
-
-def settle(client, *job_ids, seconds=60):
-    """Run worker cycles until the jobs finish and their downloads end."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        client.worker().tick()
-        jobs = [client.get(job_id) for job_id in job_ids]
-        if all(job.state == "blocked" or job.terminal and job.download_state in DONE for job in jobs):
-            return jobs
-        for job_id in job_ids:
-            due(client, job_id)
-        time.sleep(0.2)
-    raise AssertionError([(job.state, job.download_state, job.error) for job in jobs])
+lab = fake_ssh.lab  # The fixture, found by pytest under this name.
 
 
 def run_of(lab, job_id):
     """The run folder of a job's latest attempt on the machine."""
     return lab.machine.home / ".compute-runner/runs" / lab.client.get(job_id).attempts[-1].ref
-
-
-def running(client, job_id, seconds=30):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        client.worker().tick()
-        if client.get(job_id).state == "running":
-            return
-        due(client, job_id)
-        time.sleep(0.2)
-    raise AssertionError(client.get(job_id).state)
 
 
 def test_a_workload_runs_detached_and_its_outputs_come_back(lab):
@@ -426,8 +324,8 @@ def test_a_kaggle_dataset_is_copied_onto_the_machine(lab):
 def test_a_path_on_one_machine_is_not_readable_on_another(lab):
     shared = lab.machine.home / "shared"
     shared.mkdir()
-    other = LocalSsh(ssh_account().model_copy(update={"user": "lab2"}), lab.tmp / "state")
-    other.home = lab.machine.home  # Even where the same path exists, it is other data.
+    # Even where the same path exists, it is other data.
+    other = LocalSsh(ssh_account().model_copy(update={"user": "lab2"}), lab.tmp / "state", lab.machine.home)
     assert lab.machine.resolve_dataset(f"lab:{shared}").startswith(f"lab:{shared}#")
     assert other.resolve_dataset(f"lab:{shared}") is None
 
@@ -674,15 +572,15 @@ def test_commands_without_an_exit_status_or_with_passing_failures_are_transient(
         client = SimpleNamespace(
             exec_command=lambda command, timeout: (None, Stream(code), Stream(code, b"boom"))
         )
-        monkeypatch.setattr(SshProvider, "_ssh", lambda self: client)
-        return SshProvider._exec(lab.machine, "true")
+        monkeypatch.setattr(SshConnection, "client", lambda self: client)
+        return SshConnection.run(lab.machine.connection, "true")
 
     with pytest.raises(RemoteError) as dropped:
         exits(-1)
     assert not dropped.value.definitive
     monkeypatch.undo()
     for code, definitive in [(ssh_remote.TRANSIENT_EXIT, False), (1, True)]:
-        lab.machine._exec = lambda command, timeout=600, code=code: (code, "", "OSError: disk full")
+        lab.machine.connection.run = lambda command, timeout=600, code=code: (code, "", "OSError: disk full")
         with pytest.raises(RemoteError) as error:
             lab.machine._call("info")
         assert error.value.definitive is definitive
@@ -697,22 +595,36 @@ def test_sftp_failures_of_the_helper_upload_are_remote_errors(lab, monkeypatch):
         lab.machine.info()
 
 
-def test_d3_a_failure_to_measure_never_stops_a_run_or_loses_its_result(tmp_path, monkeypatch, capsys):
+def test_the_helper_is_checked_again_after_a_new_login(lab):
+    # A new login may reach a machine that changed, such as a cloud VM created again.
+    helper = Path(lab.machine._helper_path())
+    helper.unlink()
+    assert lab.machine._helper_path() == str(helper) and not helper.exists()  # Same login: no check.
+    lab.machine.connection.logins += 1
+    assert lab.machine._helper_path() == str(helper) and helper.exists()
+
+
+@pytest.mark.parametrize("failing", ["__init__", "tick", "finish"])
+def test_d3_a_failure_to_measure_never_stops_a_run_or_loses_its_result(
+    tmp_path, monkeypatch, capsys, failing
+):
+    """Measuring fails while the supervisor builds its Usage, while it samples, or at the end."""
     run = tmp_path / "run"
     (run / "working").mkdir(parents=True)
     # Long enough for the supervisor's watch loop to try measuring at least once.
     (run / "work.py").write_text("import time\ntime.sleep(1)\n")
     settings = dict(kind="script", code_file="work.py", requirements=False, timeout_seconds=30, gpu=False)
     (run / "run.json").write_text(json.dumps(settings))
+    mark_phase(run / "working", "workload")  # As the runtime marks it; the result still says so.
 
-    def broken(self):
+    def broken(self, *arguments, **options):
         raise RuntimeError("no /proc here")
 
-    monkeypatch.setattr(ssh_remote.Usage, "tick", broken)
+    monkeypatch.setattr(ssh_remote.Usage, failing, broken)
     monkeypatch.setattr(ssh_remote.signal, "signal", lambda *_: None)  # Leave pytest's handlers alone.
     outcome = ssh_remote.Supervisor(run, {}, False).supervise()
-    assert outcome["state"] == "succeeded" and outcome["cause"] is None
-    assert "KGR measurement stopped: RuntimeError: no /proc here" in capsys.readouterr().out
+    assert outcome["state"] == "succeeded" and outcome["cause"] is None and outcome["workload_started"]
+    assert capsys.readouterr().out.count("KGR measurement stopped: RuntimeError: no /proc here") == 1
     assert json.loads((run / "state.json").read_text())["state"] == "succeeded"
 
 
@@ -770,7 +682,7 @@ def test_logins_use_the_credentials_file_then_an_older_password_file(lab, tmp_pa
     assert login_secrets(machine.account) == {"key": "~/.ssh/lab", "passphrase": "p"}
     credentials_path().write_text("{broken")
     with pytest.raises(RemoteError, match="not valid JSON") as error:
-        machine._connect(None)
+        machine.connection._connect(None)
     assert error.value.kind == "auth" and error.value.definitive
 
 

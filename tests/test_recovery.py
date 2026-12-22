@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from compute_runner.history import UsageHistory
 from compute_runner.providers import RemoteError
 from compute_runner.store import Store
 
@@ -162,7 +163,7 @@ def test_a_downloaded_usage_record_reaches_the_run_folder_and_the_queue_whatever
     job = end(client, backend, job.id, state="COMPLETE")
     assert json.loads((job.result_dir / "usage.json").read_text()) == USAGE
     assert not (job.result_dir / "outputs").exists() and not (job.result_dir / "working").exists()
-    [row] = client.store.usage(job.id)
+    [row] = client.history.usage(job.id)
     assert row["attempt"] == 1 and row["state"] == "succeeded" and row["cause"] is None
     assert (row["seconds"], row["setup_seconds"], row["cpu_seconds"]) == (768.1, 1.2 + 40.1 + 3.0, 2950.0)
     assert (row["memory_peak"], row["gpu_memory_peak"]) == (3221225472, 1234)
@@ -188,7 +189,7 @@ def test_d10_a_failed_runs_cause_comes_from_its_usage_where_the_provider_gives_n
     job = client.submit(spec)
     client.worker().tick()
     job = end(client, backend, job.id)
-    assert job.attempts[-1].cause == cause and client.store.usage(job.id)[0]["cause"] == cause
+    assert job.attempts[-1].cause == cause and client.history.usage(job.id)[0]["cause"] == cause
 
 
 def test_an_unreadable_usage_record_does_not_stop_outputs_from_being_collected(setup):
@@ -197,14 +198,14 @@ def test_an_unreadable_usage_record_does_not_stop_outputs_from_being_collected(s
     job = client.submit(spec)
     client.worker().tick()
     job = end(client, backend, job.id, state="COMPLETE")
-    assert job.download_state == "complete" and client.store.usage(job.id) == []
+    assert job.download_state == "complete" and client.history.usage(job.id) == []
     backend.output_files["kgr/usage.json"] = json.dumps(
         USAGE | {"phases": "?", "gpus": 3, "cpu_seconds": "x"}
     )
     other = client.submit(spec)
     client.worker().tick()
     end(client, backend, other.id, state="COMPLETE")
-    [row] = client.store.usage(other.id)
+    [row] = client.history.usage(other.id)
     assert (row["seconds"], row["setup_seconds"], row["cpu_seconds"], row["gpu_memory_peak"]) == (None,) * 4
 
 
@@ -215,9 +216,9 @@ def test_d4_usage_rows_survive_job_record_cleanup(setup):
     client.worker().tick()
     for job in jobs:
         end(client, backend, job.id, state="COMPLETE")
-    rows = client.store.usage(jobs[0].id)
+    rows = client.history.usage(jobs[0].id)
     assert client.store.forget([job.id for job in jobs]) == [job.id for job in jobs]
-    assert client.store.usage(jobs[0].id) == rows and len(client.store.usage(jobs[1].id)) == 1
+    assert client.history.usage(jobs[0].id) == rows and len(client.history.usage(jobs[1].id)) == 1
     with sqlite3.connect(client.store.db) as db:
         # Both ran on one machine, kept once.
         assert db.execute("SELECT COUNT(*) FROM machines").fetchone() == (1,)
@@ -232,7 +233,7 @@ def test_d4_a_schema_5_queue_gains_the_usage_tables_and_a_newer_one_is_refused(s
             "UPDATE meta SET value='5' WHERE key='schema_version';"
         )
     store = Store(client.config.state_dir)
-    assert store.get(job.id).id == job.id and store.usage(job.id) == []
+    assert store.get(job.id).id == job.id and UsageHistory(store).usage(job.id) == []
     assert store.meta("schema_version") == "7"
     with sqlite3.connect(store.db) as db:
         db.execute("UPDATE meta SET value='8' WHERE key='schema_version'")

@@ -116,7 +116,7 @@ class Poller(Component):
         return (
             status.get("cause") == "lost"
             and status.get("workload_started") is False
-            and sum(earlier.state == "lost" for earlier in job.attempts) < RELAUNCHES
+            and job.lost_attempts < RELAUNCHES
         )
 
     def _relaunch(self, job: JobRecord, attempt: Attempt, status: dict) -> None:
@@ -125,7 +125,6 @@ class Poller(Component):
         run, so the job's uploads are checked again."""
         attempt.state = "lost"
         attempt.error = safe_message(status["error"]) if status.get("error") else None
-        lost = sum(earlier.state == "lost" for earlier in job.attempts)
         self.store.update(
             job.id,
             expected={job.state},
@@ -135,6 +134,6 @@ class Poller(Component):
             error=None,
             upload_refs={},
             wait_reason=f"Run lost on {attempt.account} before its workload started; "
-            f"launching again ({lost} of {RELAUNCHES})",
+            f"launching again ({job.lost_attempts} of {RELAUNCHES})",
             next_action_at=0,
         )

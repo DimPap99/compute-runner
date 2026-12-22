@@ -9,6 +9,8 @@ from typer.testing import CliRunner
 
 from compute_runner.cli import app
 from compute_runner.cli import views as views_module
+from compute_runner.cli.options import WORKLOAD
+from compute_runner.mcp_server import OPTION_NAMES, Workload
 from compute_runner.worker import DISCOVERY
 
 from conftest import due
@@ -53,6 +55,24 @@ def test_both_submit_commands_take_the_same_workload_options():
         "core_limit",
     }
     assert shared | {"requirements"} <= options("submit") & options("agent", "submit")
+
+
+def test_d12_the_mcp_workload_takes_the_options_of_the_submit_commands():
+    # Both lists are kept by hand; the MCP tool's path is the commands' source argument.
+    assert set(OPTION_NAMES) <= set(Workload.model_fields)
+    assert {OPTION_NAMES.get(name, name) for name in Workload.model_fields} - {"path"} == set(WORKLOAD)
+
+
+def test_d12_the_mcp_workload_passes_params_and_inputs_as_mappings(tmp_path):
+    script = tmp_path / "train.py"
+    script.write_text("print(1)\n")
+    inputs = {"data": str(tmp_path), "base": "kaggle:owner/slug"}
+    params = {"lr": "0.1", "epochs": 3}  # Typed already, so "0.1" stays text.
+    [spec] = Workload(path=str(script), params=params, inputs=inputs, timeout_seconds=60).specs()
+    assert spec.params == params and spec.timeout_seconds == 60
+    assert {alias: str(value) for alias, value in spec.inputs.items()} == inputs
+    with pytest.raises(ValueError, match="--input takes ALIAS=PATH"):
+        Workload(path=str(script), inputs={"data": ""}).specs()
 
 
 def test_list_filters_and_shows_names_as_written(setup, run):

@@ -82,7 +82,7 @@ class Machines:
             reconcile_seconds=1,
         )
         client = Client(config=config)
-        client.provider(account.id).trust_host()
+        client.provider(account.id).connection.trust_host()
         return client
 
 

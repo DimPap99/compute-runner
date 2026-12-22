@@ -147,20 +147,20 @@ class KaggleProvider(Provider):
         prepare_kernel(job, ref, self.attempt_folder(job, number), self.state_dir)
         return ref
 
-    def submit(self, job: JobRecord) -> dict:
+    def submit(self, job: JobRecord) -> None:
         attempt = job.attempts[-1]
-        result = self.push(
+        ref = self.push(
             self.attempt_folder(job, attempt.number),
             timeout_seconds=job.spec.timeout_seconds,
             accelerator=job.spec.accelerator,
         )
-        if result["ref"].lower() != attempt.ref.lower():
+        if ref.lower() != attempt.ref.lower():
             raise RemoteError(
                 "Kaggle returned an unexpected notebook identity; reconcile manually", "uncertain"
             )
-        return result
 
-    def push(self, folder, *, timeout_seconds, accelerator=None):
+    def push(self, folder, *, timeout_seconds, accelerator=None) -> str:
+        """Push the notebook in folder and return its reference, OWNER/SLUG."""
         try:
             response = self.api.kernels_push(str(folder), timeout=str(timeout_seconds), acc=accelerator)
         except Exception as error:
@@ -171,10 +171,8 @@ class KaggleProvider(Provider):
             )
         if not response.ref or not response.kernel_id:
             raise RemoteError("Kaggle returned no accepted kernel identity", "uncertain")
-        owner, slug, version = self.api.parse_kernel_string(self._pushed_ref(response.ref))
-        return dict(
-            ref=f"{owner}/{slug}", version=response.version_number or (int(version) if version else None)
-        )
+        owner, slug, _version = self.api.parse_kernel_string(self._pushed_ref(response.ref))
+        return f"{owner}/{slug}"
 
     def _pushed_ref(self, returned: str) -> str:
         """OWNER/SLUG[/VERSION] from the returned reference.

@@ -3,8 +3,6 @@
 import dataclasses
 import json
 import time
-import uuid
-from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -12,11 +10,10 @@ from typer.testing import CliRunner
 from compute_runner import Client, JobSpec
 from compute_runner.cli import app
 from compute_runner.estimates import Estimate
-from compute_runner.models import Attempt, JobRecord
 from compute_runner.worker import Discovery, DiscoveryFile, dispatch
 from compute_runner.worker.placement import Slots, min_min
 
-from conftest import FakeProvider, checkpoints, due, make_config
+from conftest import FakeProvider, checkpoints, due, make_config, record_run
 
 HOME, OTHER = "kaggle:tester", "kaggle:other"
 # A job's expected run on the slower and the faster account, in seconds; far apart, so the choice is clear.
@@ -35,11 +32,14 @@ WAITED = 100
 PEAK = 8 * 2**30
 # Two earlier runs of a workload, in seconds: mean 110 s, so an estimate is easy to check.
 HISTORY = (100.0, 120.0)
+# A fake estimate's interval, as a factor of its expected run: from a half to twice the run.
+SPREAD = 2.0
 
 
 class FakeEstimator:
-    """Estimates from a table of run seconds by (workload name, account), and remaining seconds of
-    launched jobs by workload name; fields overrides Estimate's other figures."""
+    """Estimates from a table of expected run seconds by (workload name, account), with SPREAD's
+    interval, and remaining seconds of launched jobs by workload name; fields overrides Estimate's
+    other figures."""
 
     def __init__(self, runs, remaining=None, **fields):
         self.runs, self.left, self.fields = runs, remaining or {}, fields
@@ -48,7 +48,8 @@ class FakeEstimator:
         seconds = self.runs.get((job.spec.name, account))
         if seconds is None:
             return None
-        found = Estimate(account, seconds, seconds, seconds, RUNS, "name+account", 0.0, 0.0, None, None)
+        low, high = seconds / SPREAD, seconds * SPREAD
+        found = Estimate(account, seconds, low, high, RUNS, "name+account", 0.0, 0.0, None, None)
         return dataclasses.replace(found, **self.fields)
 
     def remaining(self, job, now):
@@ -58,26 +59,12 @@ class FakeEstimator:
 def estimated(monkeypatch, runs, remaining=None, **fields) -> FakeEstimator:
     """Make the worker's dispatch cycles use a FakeEstimator; the test may change its table later."""
     fake = FakeEstimator(runs, remaining, **fields)
-    monkeypatch.setattr(dispatch, "Estimator", lambda store, config: fake)
+    monkeypatch.setattr(dispatch, "Estimator", lambda history, config: fake)
     return fake
 
 
 def named(spec, name, **changes):
     return spec.model_copy(update={"name": name, **changes})
-
-
-def ran(store, account, seconds, name="train"):
-    """Record a succeeded run with a final usage record, as the worker does when its outputs arrive."""
-    finished = JobRecord(
-        id=uuid.uuid4().hex,
-        spec=JobSpec(source=Path("/work/train.py"), name=name),
-        snapshot={"source": {"digest": "earlier", "bytes": 1}, "inputs": {}, "single_file": True},
-        account=account,
-        result_dir=Path("/results"),
-        state="succeeded",
-        attempts=[Attempt(number=1, account=account, ref="run")],
-    )
-    store.record_usage(finished, 1, {"final": True, "phases": {"workload": seconds}})
 
 
 # Min-min, without a worker ----------------------------------------------------------------------
@@ -158,16 +145,22 @@ def test_d6_pinned_jobs_are_never_placed(two_accounts, monkeypatch):
 
 
 @pytest.mark.parametrize("setting", ["preference", "estimate"])
-def test_d6_jobs_without_estimates_take_the_earliest_free_slot(two_accounts, monkeypatch, setting):
-    client, home, other, spec = two_accounts
-    client.config.placement, client.config.failover = setting, "auto"
-    client.config.accounts[0].cpu_limit = 1
-    home.external = {"tester/own-notebook": "cpu"}
+def test_d6_jobs_without_estimates_take_the_earliest_free_slot(tmp_path, monkeypatch, setting):
+    # Home is full; of the two free accounts, preference order lists zeta before alpha.
+    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+    config = make_config(tmp_path, "tester", "zeta", "alpha", placement=setting, failover="auto")
+    config.accounts[0].cpu_limit = 1
+    providers = {account.id: FakeProvider(config.state_dir, account.user) for account in config.accounts}
+    providers[HOME].external = {"tester/own-notebook": "cpu"}
+    client = Client(config=config, providers=providers)
     estimated(monkeypatch, {})
-    job = client.submit(named(spec, "train"))
+    script = tmp_path / "train.py"
+    script.write_text("print('training')\n")
+    job = client.submit(JobSpec(source=script, name="train"))
     client.worker().tick()
     job = client.get(job.id)
-    assert job.account == OTHER and job.state == "remote_queued" and not home.pushes
+    assert job.account == "kaggle:zeta" and job.state == "remote_queued"
+    assert [len(providers[account].pushes) for account in providers] == [0, 1, 0]
 
 
 @pytest.mark.parametrize("short_of", ["memory", "gpu time"])
@@ -178,9 +171,11 @@ def test_d6_placement_keeps_a_job_off_an_account_short_of_memory_or_gpu_time(
     client.config.placement = "estimate"
     estimated(monkeypatch, {("train", HOME): SLOW, ("train", OTHER): FAST}, memory_peak=PEAK)
     if short_of == "memory":
-        monkeypatch.setattr(client.store, "machine_memory", lambda: {OTHER: PEAK // 2})
+        # A run measured other's machine; the estimator is fake, so the run estimates nothing.
+        record_run(client.history, OTHER, FAST, name="probe", machine={"memory_bytes": PEAK // 2})
     else:
-        other.gpu_seconds = FAST / 2  # Below the run's upper estimate, FAST.
+        # Between the run's expected time, FAST, and its upper estimate, SPREAD × FAST.
+        other.gpu_seconds = FAST * (1 + SPREAD) / 2
     job = client.submit(named(spec, "train", gpu=True))
     client.worker().tick()
     job = client.get(job.id)
@@ -191,8 +186,8 @@ def test_d6_estimate_placement_moves_a_job_to_the_account_its_history_says_is_fa
     client, home, other, spec = two_accounts
     client.config.placement = "estimate"
     for seconds in HISTORY:
-        ran(client.store, HOME, seconds * 10)
-        ran(client.store, OTHER, seconds)
+        record_run(client.history, HOME, seconds * 10)
+        record_run(client.history, OTHER, seconds)
     job = client.submit(named(spec, "train"))
     client.worker().tick()
     job = client.get(job.id)
@@ -240,7 +235,7 @@ def three_accounts(tmp_path, monkeypatch):
     }
     client = Client(config=config, providers=providers)
     for seconds in HISTORY:
-        ran(client.store, HOME, seconds)
+        record_run(client.history, HOME, seconds)
     free = {account: Discovery(checked_at=time.time()) for account in providers}
     DiscoveryFile(config.state_dir).save(free)
     script = tmp_path / "train.py"
@@ -277,24 +272,41 @@ def test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates(three_accounts, mo
         assert result.exit_code == 0, (result.output, result.exception)
         return json.loads(result.stdout)
 
-    def categories(entries):
-        return [(entry["account"], entry["category"]) for entry in entries]
+    def figures(entries):
+        """Each account's estimate without start and finish, which name the minute of the request."""
+        timed = {"start", "finish"}
+        return [{key: value for key, value in entry.items() if key not in timed} for entry in entries]
 
-    expected = categories(client.agent().estimate([spec])["jobs"][0]["accounts"])
+    expected = figures(client.agent().estimate([spec])["jobs"][0]["accounts"])
+    assert [entry["run"]["seconds"] for entry in expected] == [sum(HISTORY) / 2] * 2
     workload = [str(spec.source), "--name", "train"]
     preview = command("agent", "submit", *workload, "--request-key", "k", "--dry-run")
-    assert categories(preview["estimates"][0]["accounts"]) == expected and client.list() == []
-    assert categories(command("--json", "submit", *workload, "--dry-run")[0]["estimates"]) == expected
-    assert categories(command("agent", "estimate", *workload)["jobs"][0]["accounts"]) == expected
+    assert figures(preview["estimates"][0]["accounts"]) == expected and client.list() == []
+    assert figures(command("--json", "submit", *workload, "--dry-run")[0]["estimates"]) == expected
+    assert figures(command("agent", "estimate", *workload)["jobs"][0]["accounts"]) == expected
     job = client.submit(spec)
     by_id = command("agent", "estimate", job.id[:8])
-    assert by_id["job_id"] == job.id and categories(by_id["jobs"][0]["accounts"]) == expected
+    assert by_id["job_id"] == job.id and figures(by_id["jobs"][0]["accounts"]) == expected
+
+
+def test_d7_a_dry_run_scans_each_workload_once(three_accounts, monkeypatch):
+    client, spec = three_accounts
+    scanned, preview = [], client.preview
+
+    def counted(found, account=None):
+        scanned.append(found.name)
+        return preview(found, account)
+
+    monkeypatch.setattr(client, "preview", counted)
+    found = client.agent().preview([spec, named(spec, "eval")])
+    assert scanned == ["train", "eval"]
+    assert [job["name"] for job in found["estimates"]] == ["train", "eval"]
 
 
 def test_d7_summaries_show_the_expected_run_and_a_launched_jobs_finish(setup):
     client, backend, spec = setup
     for seconds in HISTORY:
-        ran(client.store, HOME, seconds)
+        record_run(client.history, HOME, seconds)
     job = client.submit(named(spec, "train"))
     unseen = client.submit(named(spec, "new"))
     summaries = {item["id"]: item for item in client.agent().status()["jobs"]}

@@ -18,7 +18,6 @@ from pathlib import Path
 
 from .models import COLLECTED, MOVABLE, TERMINAL, BatchRecord, Config, JobRecord, slim_snapshot
 from .paths import application_dir, run_folder, run_number
-from .runtime import json_digest
 
 logger = logging.getLogger(__name__)
 LOW_DISK_FRACTION = 0.10
@@ -144,72 +143,12 @@ def atomic_json(path: Path, value, *, if_changed=False) -> bool:
     return True
 
 
-def _compact_json(value, *, sort_keys=False) -> str:
+def compact_json(value, *, sort_keys=False) -> str:
     """A record as the queue stores it: compact UTF-8, as pydantic writes it.
 
     sort_keys makes it canonical, so equal values are equal text, as usage rows' params must be.
     """
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
-
-
-# A usage summary's fields (see runtime.Usage) that its row keeps as JSON detail; the sample
-# series stays in the run folder.
-USAGE_DETAIL = (
-    "method",
-    "mean_cores",
-    "peak_cores",
-    "phases",
-    "gpus",
-    "limits",
-    "charged_peak_bytes",
-    "oom_kills",
-    "final",
-)
-# What the views read of a usage row besides its detail: the attempt, then its figures (seconds and
-# bytes).
-USAGE_COLUMNS = (
-    "attempt",
-    "account",
-    "state",
-    "cause",
-    "seconds",
-    "setup_seconds",
-    "cpu_seconds",
-    "memory_peak",
-    "gpu_memory_peak",
-)
-
-
-def _figure(value):
-    """A measured number, or None: the summary is written on the machine, where the workload could
-    overwrite it with anything, and must not stop its outputs from being collected."""
-    return value if isinstance(value, int | float) and not isinstance(value, bool) else None
-
-
-def _shaped(value, kind):
-    """value if it is of kind (dict or list), else an empty one; see _figure."""
-    return value if isinstance(value, kind) else kind()
-
-
-def params_key(params: dict) -> str:
-    """A job's parameters as usage rows keep them, so estimates find runs with equal parameters."""
-    return _compact_json(params, sort_keys=True)
-
-
-# The usage rows estimates learn from (D-5): runs that succeeded, whose usage record is final and
-# measured the workload phase.
-HISTORY = "state='succeeded' AND json_extract(detail,'$.final')=1 AND seconds IS NOT NULL"
-# A bundle call shorter than this found the bundle on the account rather than transferring it, so
-# it times no upload.
-MIN_UPLOAD_SECONDS = 1.0
-
-
-def _newest(table: str, columns: str, where: str) -> str:
-    """A subquery of table's rows that match where, with each account's rows numbered n from its newest."""
-    return (
-        f"(SELECT account,{columns},ROW_NUMBER() OVER "
-        f"(PARTITION BY account ORDER BY recorded_at DESC,rowid DESC) AS n FROM {table} WHERE {where})"
-    )
 
 
 def vacuum(db) -> None:
@@ -229,13 +168,30 @@ class Store:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = root / "queue.sqlite3"
         self._local = threading.local()
-        with self.connection() as db:
-            self._migrate(db)
+        self._migrate()
         os.chmod(self.db, 0o600)
 
-    @staticmethod
-    def _migrate(db):
+    def _migrate(self):
         """Create the schema, or upgrade an older one; a newer schema is refused."""
+        with self.connection() as db:
+            self._create(db)
+        with self.transaction(write=True) as db:
+            if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
+                # Schema 5: a receipt's path follows from its name (see results.OutputSink.place).
+                db.execute("ALTER TABLE outputs DROP COLUMN path")
+            if "start_delay" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
+                # Schema 7; appended last, as in a new queue's table, so rows insert alike in both.
+                db.execute("ALTER TABLE usage ADD COLUMN start_delay REAL")
+        if int(self.meta("compacted", 0)) < COMPACTED:
+            self._compact()
+
+    @staticmethod
+    def _create(db):
+        """Create the tables and indexes a queue lacks, once its schema is known not to be newer.
+
+        Outside any transaction: executescript commits an open one before it runs (Python's
+        sqlite3), so the script that must be atomic begins and commits its own.
+        """
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -308,68 +264,82 @@ class Store:
             UPDATE meta SET value='7' WHERE key='schema_version';
             COMMIT;
         """)
-        if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
-            # Schema 5: a receipt's path follows from its name (see results.OutputSink.place).
-            db.execute("ALTER TABLE outputs DROP COLUMN path")
-            db.commit()
-        db.execute("BEGIN IMMEDIATE")
-        if "start_delay" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
-            # Schema 7; appended last, as in a new queue's table, so rows insert alike in both.
-            db.execute("ALTER TABLE usage ADD COLUMN start_delay REAL")
-        db.execute("COMMIT")
-        if int(Store.meta_value(db, "compacted", 0)) < COMPACTED:
-            Store._compact(db)
 
     @staticmethod
     def meta_value(db, key, default=None):
         row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
 
-    @staticmethod
-    def _compact(db):
+    def _compact(self):
         """Once per queue and compaction version, slim job records (see slim_snapshot).
 
         1: input file lists, and each job's latest event only; 2: source file lists. The space
         freed goes back to the file system. Records are edited as JSON, so one this version cannot
         load is slimmed too.
         """
-        db.execute("BEGIN IMMEDIATE")
-        if int(Store.meta_value(db, "compacted", 0)) < COMPACTED:
-            for job_id, text in db.execute("SELECT id,record FROM jobs").fetchall():
-                record = json.loads(text)
-                snapshot = record.get("snapshot", {})
-                if (slim := slim_snapshot(snapshot)) is not snapshot:
-                    record["snapshot"] = slim
-                    db.execute("UPDATE jobs SET record=? WHERE id=?", (_compact_json(record), job_id))
-            db.execute("DELETE FROM events WHERE id NOT IN (SELECT MAX(id) FROM events GROUP BY job_id)")
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('compacted',?)", (str(COMPACTED),))
-        db.execute("COMMIT")
-        vacuum(db)
+        with self.transaction(write=True) as db:
+            if int(self.meta_value(db, "compacted", 0)) < COMPACTED:
+                for job_id, text in db.execute("SELECT id,record FROM jobs").fetchall():
+                    record = json.loads(text)
+                    snapshot = record.get("snapshot", {})
+                    if (slim := slim_snapshot(snapshot)) is not snapshot:
+                        record["snapshot"] = slim
+                        db.execute("UPDATE jobs SET record=? WHERE id=?", (compact_json(record), job_id))
+                db.execute("DELETE FROM events WHERE id NOT IN (SELECT MAX(id) FROM events GROUP BY job_id)")
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('compacted',?)", (str(COMPACTED),))
+        with self.connection() as db:
+            vacuum(db)
 
     @contextmanager
     def connection(self):
-        """This thread's connection to the queue, committed when the outermost block ends.
+        """This thread's connection to the queue, in autocommit mode: a statement outside a
+        transaction() commits on its own, and one inside joins it.
 
         One connection per thread and process, kept open: opening one per call made every call pay
-        for a connection, a schema read and a WAL checkpoint. A block opened inside another joins its
-        transaction rather than committing it early.
+        for a connection, a schema read and a WAL checkpoint. Transactions begin only in
+        transaction(), never implicitly; VACUUM and executescript need the connection outside one.
         """
         local = self._local
         if getattr(local, "pid", None) != os.getpid():  # A forked child must not share the parent's.
-            local.db, local.depth, local.pid = sqlite3.connect(self.db, timeout=30), 0, os.getpid()
+            local.db = sqlite3.connect(self.db, timeout=30, isolation_level=None)
             local.db.execute("PRAGMA synchronous=FULL")
-        db = local.db
-        local.depth += 1
-        try:
-            yield db
-            if local.depth == 1:
-                db.commit()
-        except BaseException:
-            if local.depth == 1:
-                db.rollback()
-            raise
-        finally:
-            local.depth -= 1
+            local.depth, local.write, local.pid = 0, False, os.getpid()
+        yield local.db
+
+    @contextmanager
+    def transaction(self, *, write: bool = False):
+        """A transaction on this thread's connection; yields the connection.
+
+        The outermost block begins it, and commits it when it ends or rolls it back on an error.
+        write begins it IMMEDIATE, so it holds the write lock from the start and cannot fail to get
+        it halfway; otherwise it is deferred, and its reads share one snapshot.
+
+        A block inside another joins that transaction through a savepoint: nothing it writes
+        commits before the outermost block ends, and an error inside it undoes its own changes as it
+        propagates. A write block inside a read one is refused with RuntimeError: SQLite would
+        upgrade the read at its first write, which in WAL mode fails at once when another
+        connection wrote since the read began (own knowledge). Begin the outer block with write=True.
+        """
+        with self.connection() as db:
+            local = self._local
+            outer = local.depth == 0
+            if write and not (outer or local.write):
+                raise RuntimeError("A write cannot join a read transaction; begin the outer one to write")
+            savepoint = f"nested{local.depth}"
+            db.execute(("BEGIN IMMEDIATE" if write else "BEGIN") if outer else f"SAVEPOINT {savepoint}")
+            local.write = write if outer else local.write
+            local.depth += 1
+            try:
+                yield db
+                db.execute("COMMIT" if outer else f"RELEASE {savepoint}")
+            except BaseException:
+                if db.in_transaction:  # Some errors make SQLite roll the transaction back itself.
+                    db.execute("ROLLBACK" if outer else f"ROLLBACK TO {savepoint}")
+                    if not outer:
+                        db.execute(f"RELEASE {savepoint}")
+                raise
+            finally:
+                local.depth -= 1
 
     @staticmethod
     def _event(db, job, detail):
@@ -420,8 +390,7 @@ class Store:
         return None
 
     def request(self, request_key, fingerprint):
-        with self.connection() as db:
-            db.execute("BEGIN")
+        with self.transaction() as db:
             return self._request(db, request_key, fingerprint)
 
     def add_batch(self, batch: BatchRecord, *, request_key, fingerprint, experiments=None):
@@ -432,8 +401,7 @@ class Store:
         """
         created = []
         try:
-            with self.connection() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True) as db:
                 previous = self._request(db, request_key, fingerprint)
                 if previous is not None:
                     return previous
@@ -501,181 +469,6 @@ class Store:
                 (job_id, name, bytes, sha256),
             )
 
-    def record_usage(self, job: JobRecord, attempt_number: int, usage: dict) -> None:
-        """Keep what an attempt measured (a runtime.Usage summary) with the fields that group similar
-        runs: name, params, source digest and pool. Its machine's profile is kept once per account.
-
-        seconds is the workload phase, setup_seconds the phases before it; gpu_memory_peak sums the
-        run's GPUs; start_delay is the time from the provider accepting the run to reporting it
-        running (its queue and boot), on the worker's clock. Recording an attempt again replaces its row.
-        """
-        attempt = next(attempt for attempt in job.attempts if attempt.number == attempt_number)
-        known = attempt.accepted_at is not None and attempt.running_at is not None
-        phases = {name: _figure(value) for name, value in _shaped(usage.get("phases"), dict).items()}
-        setup = [value for name, value in phases.items() if name != "workload" and value is not None]
-        gpus = [
-            _figure(_shaped(gpu, dict).get("memory_peak_bytes")) for gpu in _shaped(usage.get("gpus"), list)
-        ]
-        gpus = [peak for peak in gpus if peak is not None]
-        profile = _shaped(usage.get("machine"), dict)
-        now = time.time()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            machine = self._machine(db, attempt.account, profile, now) if profile else None
-            db.execute(
-                "INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    job.id,
-                    attempt.number,
-                    attempt.account,
-                    machine,
-                    job.spec.name,
-                    params_key(job.spec.params),
-                    job.snapshot["source"]["digest"],
-                    job.pool,
-                    job.state,
-                    attempt.cause,
-                    now,
-                    phases.get("workload"),
-                    sum(setup) if setup else None,
-                    _figure(usage.get("cpu_seconds")),
-                    _figure(usage.get("memory_peak_bytes")),
-                    sum(gpus) if gpus else None,
-                    _compact_json({key: usage[key] for key in USAGE_DETAIL if key in usage}, sort_keys=True),
-                    attempt.running_at - attempt.accepted_at if known else None,
-                ),
-            )
-
-    @staticmethod
-    def _machine(db, account: str, profile: dict, now: float) -> int:
-        """The row of the account's machine with this profile, added or marked seen now."""
-        return db.execute(
-            "INSERT INTO machines(account,digest,profile,first_seen,last_seen) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(account,digest) DO UPDATE SET last_seen=excluded.last_seen RETURNING id",
-            (account, json_digest(profile), _compact_json(profile, sort_keys=True), now, now),
-        ).fetchall()[0][0]
-
-    def usage(self, job_id) -> list[dict]:
-        """What each of a job's downloaded attempts measured, oldest first: USAGE_COLUMNS, the
-        row's detail, and the machine's profile."""
-        columns = ",".join("u." + name for name in USAGE_COLUMNS)
-        with self.connection() as db:
-            rows = db.execute(
-                f"SELECT {columns},u.detail,m.profile FROM usage u LEFT JOIN machines m ON m.id=u.machine "
-                "WHERE u.job_id=? ORDER BY u.attempt",
-                (job_id,),
-            ).fetchall()
-        return [
-            dict(zip(USAGE_COLUMNS, row, strict=False))
-            | json.loads(row[-2])
-            | {"machine": json.loads(row[-1] or "null")}
-            for row in rows
-        ]
-
-    def machine_memory(self) -> dict[str, int]:
-        """The most memory any run on each account could use: the largest memory_bytes among its
-        machine profiles. A profile is a run's view, which a job's memory limit or a provider's
-        session type can make smaller than the machine (see runtime.Usage)."""
-        with self.connection() as db:
-            rows = db.execute(
-                "SELECT account,MAX(json_extract(profile,'$.memory_bytes')) FROM machines "
-                "GROUP BY account HAVING MAX(json_extract(profile,'$.memory_bytes')) IS NOT NULL"
-            ).fetchall()
-        return dict(rows)
-
-    def machine_profiles(self) -> dict[str, dict]:
-        """Each account's machine as its runs recorded it: the newest profile's CPU model and Python,
-        with the most cores and memory any run on that CPU model could use, as machine_memory takes
-        them, since a job's limits shrink its view. Profiles of another CPU model are of a machine
-        the account no longer reaches (own reasoning)."""
-        with self.connection() as db:
-            rows = db.execute("SELECT account,profile FROM machines ORDER BY last_seen,id").fetchall()
-        profiles = {}
-        for account, text in rows:
-            profiles.setdefault(account, []).append(json.loads(text))
-        found = {}
-        for account, seen in profiles.items():
-            newest = seen[-1]
-            same = [profile for profile in seen if profile.get("cpu_model") == newest.get("cpu_model")]
-            largest = {
-                key: max((profile[key] for profile in same if profile.get(key) is not None), default=None)
-                for key in ("cores", "memory_bytes")
-            }
-            found[account] = largest | {key: newest.get(key) for key in ("cpu_model", "python")}
-        return found
-
-    # Readers for estimates (see estimates.py); each is one query.
-
-    def history(self, name: str, pool: str) -> list[dict]:
-        """The HISTORY rows of one workload name and pool, newest first, with what categories compare."""
-        columns = ("account", "params", "source", "seconds", "memory_peak", "gpu_memory_peak")
-        with self.connection() as db:
-            rows = db.execute(
-                f"SELECT {','.join(columns)} FROM usage WHERE name=? AND pool=? AND {HISTORY} "
-                "ORDER BY recorded_at DESC,rowid DESC",
-                (name, pool),
-            ).fetchall()
-        return [dict(zip(columns, row, strict=True)) for row in rows]
-
-    def group_means(self, pool: str) -> list[tuple[str, str, str, str, float]]:
-        """(name, params, source, account, mean seconds) over the HISTORY rows of a pool: what speed
-        factors compare."""
-        with self.connection() as db:
-            return db.execute(
-                f"SELECT name,params,source,account,AVG(seconds) FROM usage WHERE pool=? AND {HISTORY} "
-                "GROUP BY name,params,source,account",
-                (pool,),
-            ).fetchall()
-
-    def setup_times(self, pool: str, recent: int) -> dict[str, tuple[float | None, float | None]]:
-        """Per account, the mean setup_seconds and mean start_delay of its newest HISTORY rows of a pool
-        (at most recent of them, any name); None where none of them has the figure."""
-        rows = _newest("usage", "setup_seconds,start_delay", f"pool=? AND {HISTORY}")
-        with self.connection() as db:
-            found = db.execute(
-                f"SELECT account,AVG(setup_seconds),AVG(start_delay) FROM {rows} WHERE n<=? GROUP BY account",
-                (pool, recent),
-            ).fetchall()
-        return {account: (setup, delay) for account, setup, delay in found}
-
-    def record_upload(self, account: str, digest: str, *, bytes: int, seconds: float) -> None:
-        """Note that the account holds a bundle, and how long making it available took.
-
-        A call shorter than MIN_UPLOAD_SECONDS only found the bundle there, so it keeps a row
-        that timed a transfer.
-        """
-        with self.connection() as db:
-            db.execute(
-                "INSERT INTO uploads VALUES (?,?,?,?,?) ON CONFLICT(account,digest) DO UPDATE SET "
-                "bytes=excluded.bytes,seconds=excluded.seconds,recorded_at=excluded.recorded_at "
-                "WHERE excluded.seconds>=?",
-                (account, digest, bytes, seconds, time.time(), MIN_UPLOAD_SECONDS),
-            )
-
-    def uploaded(self, account: str, digests) -> set[str]:
-        """Which of the digests the account holds, as far as record_upload saw."""
-        digests = list(digests)
-        if not digests:
-            return set()
-        marks = ",".join("?" * len(digests))
-        with self.connection() as db:
-            rows = db.execute(
-                f"SELECT digest FROM uploads WHERE account=? AND digest IN ({marks})", [account, *digests]
-            ).fetchall()
-        return {row[0] for row in rows}
-
-    def upload_rates(self, recent: int) -> dict[str, float]:
-        """Each account's upload rate in bytes per second: the bytes over the seconds of its newest
-        timed uploads (at least MIN_UPLOAD_SECONDS; at most recent of them)."""
-        rows = _newest("uploads", "bytes,seconds", "seconds>=?")
-        with self.connection() as db:
-            found = db.execute(
-                f"SELECT account,SUM(bytes)/SUM(seconds) FROM {rows} WHERE n<=? "
-                "GROUP BY account HAVING SUM(bytes)>0",
-                (MIN_UPLOAD_SECONDS, recent),
-            ).fetchall()
-        return dict(found)
-
     def dataset_copy(self, source) -> dict | None:
         """The local bundle made from a provider dataset version, if one was made."""
         with self.connection() as db:
@@ -711,8 +504,7 @@ class Store:
             yield try_lock(lock)
 
     def batch(self, batch_id):
-        with self.connection() as db:
-            db.execute("BEGIN")
+        with self.transaction() as db:
             return self._batch(db, batch_id)
 
     def resolve_id(self, prefix):
@@ -775,8 +567,7 @@ class Store:
         A batch lists in submission order; otherwise by creation time, oldest first unless
         newest_first. account and pool ("cpu" or "gpu") narrow the selection.
         """
-        with self.connection() as db:
-            db.execute("BEGIN")
+        with self.transaction() as db:
             where, args = self._filters(db, batch_id, job_ids, states, account, pool)
             counts = dict(
                 db.execute(
@@ -795,8 +586,7 @@ class Store:
 
     def changes(self, *, after=0, batch_id=None, limit=20):
         """Coalesced current states, not historical records. Cursor and rows share a snapshot."""
-        with self.connection() as db:
-            db.execute("BEGIN")
+        with self.transaction() as db:
             where, args = self._filters(db, batch_id)
             # The highest ID ever given, which stays when that event's job is removed.
             high = db.execute(
@@ -851,8 +641,7 @@ class Store:
         """
         terminal = ",".join("?" * len(TERMINAL))
         removed = []
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(write=True) as db:
             for job_id in job_ids:
                 deleted = db.execute(
                     f"DELETE FROM jobs WHERE id=? AND state IN ({terminal})", (job_id, *sorted(TERMINAL))
@@ -887,8 +676,7 @@ class Store:
             "state IN ('blocked','needs_attention') OR json_extract(record,'$.download_state')='error' "
             "OR (state IN ('queued','preparing') AND json_extract(record,'$.suggested_account') IS NOT NULL)"
         )
-        with self.connection() as db:
-            db.execute("BEGIN")
+        with self.transaction() as db:
             total = db.execute(f"SELECT COUNT(*) FROM jobs WHERE {where}").fetchone()[0]
             rows = db.execute(
                 f"SELECT record FROM jobs WHERE {where} ORDER BY created DESC,id DESC LIMIT ?", (limit,)
@@ -907,8 +695,7 @@ class Store:
         return {job_id: (batch_id, position) for job_id, batch_id, position in rows}
 
     def update(self, job_id: str, *, expected=None, **changes) -> JobRecord | None:
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(write=True) as db:
             row = db.execute("SELECT record FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(job_id)

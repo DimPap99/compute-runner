@@ -8,13 +8,13 @@ import time
 
 import yaml
 
-from .estimates import MIN_RUNS, Estimator
+from .estimates import Estimator
 from .logcache import LogCache
 from .models import ACTIVE, HALTED, PENDING, checked_states
 from .providers import short
 from .results import RUN_LOG, RUN_RECORD, listed_outputs
-from .views import CapacityView
-from .worker.placement import Slots, accepts, clock
+from .views import CapacityView, EstimateView
+from .worker.placement import clock
 
 # Operation failures reported to callers as a message; anything else is a bug and keeps its traceback.
 ERRORS = (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, yaml.YAMLError)
@@ -102,49 +102,6 @@ def expected(job, estimator, now) -> dict | None:
     return value
 
 
-class Estimates:
-    """Each account's estimate for jobs, and when they could start and finish there (D-7).
-
-    One Estimator and one slot model serve a whole response; both read local state only, the slots
-    from the worker's last discovery, as the other views do.
-    """
-
-    def __init__(self, client):
-        view = CapacityView(client)
-        self.client, self.now = client, view.now
-        self.estimator = Estimator(client.store, client.config)
-        self.slots = Slots.build(view.capacity, self.estimator, client.store.list({"preparing"}), self.now)
-
-    def job(self, job) -> dict:
-        """The job's name and parameters, and an entry for each account that can run its spec."""
-        accounts = [
-            self._account(job, account.id)
-            for account in self.client.config.accounts
-            if accepts(self.client.provider(account.id), job.spec)
-        ]
-        return dict(name=short(job.spec.name, 100), params=job.spec.params, accounts=accounts)
-
-    def _account(self, job, account: str) -> dict:
-        found = self.estimator.estimate(job, account)
-        if found is None:
-            return dict(
-                account=account, run=None, note=f"No estimate: fewer than {MIN_RUNS} similar earlier runs"
-            )
-        # The earliest slot there, without the others this response estimates.
-        start = self.slots.earliest((account, job.pool))
-        return dict(
-            account=account,
-            run=dict(seconds=round(found.seconds), low=round(found.low), high=round(found.high)),
-            setup=round(found.setup),
-            upload=round(found.upload),
-            start=clock(start),
-            finish=clock(start + found.total),
-            category=found.category,
-            runs=found.runs,
-            memory_peak=found.memory_peak,
-        )
-
-
 def _page_bounds(limit, offset=0):
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer between 1 and 100")
@@ -170,7 +127,7 @@ class AgentClient:
         their place in it; otherwise a job in a batch carries both, and one in none neither (D-12).
         """
         batches = self.client.store.batch_positions([job.id for job in jobs])
-        estimator, now = Estimator(self.client.store, self.client.config), time.time()
+        estimator, now = Estimator(self.client.history, self.client.config), time.time()
         summaries = [
             summary(job, expected(job, estimator, now)) | self._batch_fields(batches.get(job.id), batch_id)
             for job in jobs
@@ -309,7 +266,7 @@ class AgentClient:
         available to new work, the GPUs its jobs may use and the profile its runs recorded (see
         CapacityView.machine_row). Kaggle accounts are left out: they report no machine."""
         view = CapacityView(self.client, live=live, provider="ssh")
-        profiles = self.client.store.machine_profiles()
+        profiles = self.client.history.machine_profiles()
         return dict(
             schema_version=1,
             machines=[view.machine_row(account.id, profiles.get(account.id)) for account in view.accounts],
@@ -374,7 +331,7 @@ class AgentClient:
             ref=job.remote_ref,
             requested=dict(gpu=job.spec.gpu, accelerator=job.spec.accelerator)
             | {key: item for key, item in limits.items() if item is not None},
-            usage=self.client.store.usage(job.id),
+            usage=self.client.history.usage(job.id),
         )
         if not job.remote_ref:
             return value
@@ -403,7 +360,7 @@ class AgentClient:
 
     def preview(self, specs, *, account=None):
         """Small upload inventory, and estimate()'s jobs (the first 20); no snapshots, queue writes,
-        or remote calls."""
+        or remote calls. Each spec's project is scanned once (Client.preview)."""
         self.client.check_batch_size(specs)
         plans = [self.client.preview(spec, account) for spec in specs]
         return dict(
@@ -416,30 +373,28 @@ class AgentClient:
             gpu_jobs=sum(spec.gpu for spec in specs),
             internet_jobs=sum(spec.internet for spec in specs),
             private=True,
-            estimates=self.estimate(specs, account=account)["jobs"],
+            estimates=self.estimate(specs, account=account, plans=plans)["jobs"],
         )
 
-    def estimate(self, specs=None, *, job_id=None, account=None, limit=20):
+    def estimate(self, specs=None, *, job_id=None, account=None, limit=20, plans=None):
         """What earlier runs say a workload's jobs, or a queued job, would take on each account that
         can run them, and when they could start and finish there (D-7). Local; queues nothing.
 
         Give specs (submitted on account, as submit would) or job_id. At most limit jobs are listed,
-        of total; an account without an estimate says so.
+        of total; an account without an estimate says so. plans are the specs' previews when the
+        caller made them (preview does), so their projects are not scanned again.
         """
         _page_bounds(limit)
         if (specs is None) == (job_id is None):
             raise ValueError("Give either a workload or a job ID")
-        if job_id is None:
-            self.client.check_batch_size(specs)
-            jobs = [
-                self.client.draft(spec, self.client.preview(spec, account), account) for spec in specs[:limit]
-            ]
-            value = dict(schema_version=1, total=len(specs))
-        else:
-            jobs = [self.client.get(self.client.store.resolve_id(job_id))]
-            value = dict(schema_version=1, job_id=jobs[0].id, total=1)
-        view = Estimates(self.client)
-        return value | {"jobs": [view.job(job) for job in jobs]}
+        view = EstimateView(self.client)
+        if job_id is not None:
+            job = self.client.get(self.client.store.resolve_id(job_id))
+            return dict(schema_version=1, job_id=job.id, total=1, jobs=[view.job(job)])
+        self.client.check_batch_size(specs)
+        plans = plans or [None] * len(specs)
+        jobs = [view.spec(spec, account, plan) for spec, plan in zip(specs[:limit], plans, strict=False)]
+        return dict(schema_version=1, total=len(specs), jobs=jobs)
 
     def retry(self, job_ids=None, *, request_key, account=None, batch_id=None, states=None):
         """Queue finished or blocked jobs' saved code as new jobs, on their accounts unless one is given.
