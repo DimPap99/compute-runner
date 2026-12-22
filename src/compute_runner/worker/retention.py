@@ -7,7 +7,7 @@ import time
 
 from ..bundle import bundle_manifest, bundle_payload, release_bundle
 from ..cleanup import Cleanup, JobIndex
-from ..results import derived_root, outputs_dir
+from ..results import derived_root, derived_source
 from .context import Component
 
 logger = logging.getLogger(__name__)
@@ -61,17 +61,13 @@ class Retention(Component):
         return freed
 
     def _remakeable(self, index: JobIndex, digest: str) -> bool:
-        """Whether every job output a bundle was made from still holds its files unchanged, so that a
-        retry or continuation could make it again (the check Client._rebuild makes)."""
+        """Whether every job output a bundle was made from is downloaded and still holds its files
+        unchanged, so that a retry or continuation could make it again: Client._rebuild's check."""
         records = bundle_manifest(self.config.state_dir, digest)
         for reference in {job.derived_inputs[digest] for job in index.users(digest)}:
-            source_id, _, path = reference.partition("/")
-            source = index.by_id.get(source_id)
-            if source is None:
-                return False
             try:
-                derived_root(outputs_dir(source) / path, records)
-            except (OSError, ValueError):
+                derived_root(derived_source(reference, index.by_id.__getitem__), records)
+            except (KeyError, OSError, ValueError):  # KeyError: the source job's record is gone.
                 return False
         return True
 

@@ -50,6 +50,20 @@ def outputs_dir(job: JobRecord) -> Path:
     return job.result_dir / "outputs" / ("outputs" if job.run is None else "")
 
 
+def derived_source(reference: str, job_of) -> Path:
+    """The downloaded file or folder that a job:ID[/PATH] input names in that job's outputs; job_of
+    looks a job up by ID. Raises ValueError while the job's outputs are not all downloaded or when
+    the path is not there: then nothing can be taken from it, nor a bundle made again from it."""
+    job_id, _, path = reference.partition("/")
+    job = job_of(job_id)
+    if job.download_state != "complete":
+        raise ValueError(f"Outputs of job {job.id} are not downloaded yet ({job.download_state})")
+    found = outputs_dir(job) / path
+    if not found.exists():
+        raise ValueError(f"Job {job.id} has no output {path or 'folder'}")
+    return found
+
+
 def derived_root(found: Path, records: dict) -> Path:
     """The folder that a bundle made from the job outputs found (a job:ID[/PATH] input) holds its
     files relative to, once every recorded file is there unchanged. Raises ValueError or OSError

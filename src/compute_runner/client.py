@@ -12,7 +12,7 @@ from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapsho
 from .history import UsageHistory
 from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
-from .results import derived_root, experiment_dir, outputs_dir, verified_checkpoint
+from .results import derived_root, derived_source, experiment_dir, outputs_dir, verified_checkpoint
 from .runtime import file_digest, json_digest, safe_relative
 from .store import Store, load_config, try_lock
 from .worker import Worker, collect_outputs
@@ -112,19 +112,8 @@ class Client:
             if reference is None:
                 inputs[alias] = value
             elif reference[0] == "job":
-                inputs[alias] = self._job_output(reference[1])
+                inputs[alias] = derived_source(reference[1], self.get)
         return spec.model_copy(update={"inputs": inputs})
-
-    def _job_output(self, value):
-        """The downloaded file or folder that job:ID[/PATH] names in that job's KGR_OUTPUT_DIR."""
-        job_id, _, path = value.partition("/")
-        job = self.get(job_id)
-        if job.download_state != "complete":
-            raise ValueError(f"Outputs of job {job.id} are not downloaded yet ({job.download_state})")
-        found = outputs_dir(job) / path
-        if not found.exists():
-            raise ValueError(f"Job {job.id} has no output {path or 'folder'}")
-        return found
 
     def _experiment(self, spec):
         folder = experiment_dir(spec, self.config)
@@ -382,7 +371,7 @@ class Client:
         """Make a released bundle again from the job outputs it came from (see bundle.release_bundle)."""
         alias = next(alias for alias, bundle in job.snapshot["inputs"].items() if bundle["digest"] == digest)
         reference = job.derived_inputs[digest]
-        found = self._job_output(reference)
+        found = derived_source(reference, self.get)
         records = bundle_manifest(self.config.state_dir, digest)
         try:
             root = derived_root(found, records)

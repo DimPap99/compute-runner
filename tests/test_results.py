@@ -388,7 +388,7 @@ def test_d13_a_resume_bundle_is_released_after_its_job_and_rebuilt_on_retry(setu
         client.retry(resumed.id)
 
 
-def test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy(setup):
+def test_d13_an_archive_stays_while_a_rebuild_from_its_run_folder_would_be_refused(setup):
     client, backend, spec = setup
     checkpoints(backend)
     job = client.submit(spec)
@@ -402,6 +402,10 @@ def test_d13_an_archive_whose_run_folder_lost_its_files_stays_as_the_only_copy(s
     yesterday = time.time() - 2 * 86400
     os.utime(payload, (yesterday, yesterday))
     retention = client.worker().retention
+    # The source job's download is not complete, so a rebuild would refuse to take its files.
+    client.store.update(job.id, download_state="error")
+    assert retention.release_rebuildable(time.time()) == 0 and payload.is_file()
+    client.store.update(job.id, download_state="complete")
     # Its checkpoint was overwritten with other bytes of the same size: nothing could make it again.
     checkpoint = outputs_dir(job) / "checkpoints/checkpoint-step-000000000010.pt"
     checkpoint.write_bytes(b"x" * checkpoint.stat().st_size)
