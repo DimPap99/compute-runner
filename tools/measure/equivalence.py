@@ -1,7 +1,8 @@
 """One-off: the rewritten per-kind patterns and the combined screen against the original patterns.
 
 Usage: python equivalence.py OLD_SECURITY NEW_SECURITY: the paths of security.py before (security_before.py)
-and after. The run of 2026-12-22 compared security_before.py with the phase 1 src/compute_runner/security.py.
+and after. The run of 2026-12-22 compared security_before.py (HEAD a83f0a4) with the phase 1
+src/compute_runner/security.py (first committed in e917596).
 equivalence2.py imports this module and takes the same arguments.
 """
 

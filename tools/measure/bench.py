@@ -2,7 +2,7 @@
 
 Usage: python bench.py DATA_FOLDER BUNDLES_FOLDER. DATA_FOLDER is an existing empty folder the
 script fills with 10 files of 20 MiB; BUNDLES_FOLDER receives the bundle. The run of 2026-12-22
-used bench/data and bench/state/bundles in the scratch folder.
+used bench/data and bench/state/bundles in the scratch folder. It measured HEAD a83f0a4.
 """
 
 import hashlib

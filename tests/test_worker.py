@@ -6,6 +6,7 @@ import pytest
 
 from compute_runner import Account, JobSpec
 from compute_runner.providers import RemoteError
+from compute_runner.worker import WorkerFiles
 
 from conftest import due
 
@@ -263,7 +264,7 @@ def test_cancel_refuses_unconfirmed_submissions(setup):
 
 def test_only_one_worker_holds_lock(setup):
     client, _, _ = setup
-    with client.store.worker_lock():
+    with WorkerFiles(client.config.state_dir).worker_lock():
         with pytest.raises(RuntimeError, match="already owns"):
             client.worker().tick()
 

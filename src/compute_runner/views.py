@@ -12,9 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .estimates import MIN_RUNS, Estimator
 from .models import ACTIVE, Account, JobRecord, JobSpec, Pool
-from .providers import safe_message, short
+from .providers import adapter, safe_message, short
+from .results import local_time
 from .worker.capacity import POOLS, Capacity, Discovery, DiscoveryFile
-from .worker.placement import Slots, accepts, clock
+from .worker.placement import Slots
+
+# Names and accelerators in responses are cut to this many characters.
+NAME_CHARS = 100
 
 
 class CapacityView:
@@ -76,8 +80,8 @@ class CapacityView:
         for pool in POOLS:
             limit, free = self.capacity.limit(account.id, pool), self.capacity.free(account.id, pool)
             row[pool] = dict(used=used[pool], limit=limit, free=free)
-        # SSH machines have no GPU time limit; null elsewhere means not checked yet.
-        row["gpu_quota_limited"] = account.provider != "ssh"
+        # Where GPU time is limited (not on SSH machines), null means not checked yet.
+        row["gpu_quota_limited"] = adapter(account.provider).gpu_time_limited
         row["gpu_quota_seconds"] = None if found.gpu_seconds is None else round(found.gpu_seconds)
         if found.gpu_refresh_at is not None:
             row["gpu_refresh_at"] = found.gpu_refresh_at
@@ -167,11 +171,11 @@ class CapacityView:
             ref=attempt.ref,
             resource=job.pool,
             job_id=job.id,
-            name=short(job.spec.name, 100),
+            name=short(job.spec.name, NAME_CHARS),
             state=job.state,
             elapsed_seconds=max(0, round(self.now - attempt.started_at)),
         )
-        extra = dict(accelerator=short(job.spec.accelerator, 100), url=job.url)
+        extra = dict(accelerator=short(job.spec.accelerator, NAME_CHARS), url=job.url)
         return run | {key: item for key, item in extra.items() if item}
 
     @staticmethod
@@ -204,9 +208,9 @@ class EstimateView:
         accounts = [
             self._account(job, account.id)
             for account in self.client.config.accounts
-            if accepts(self.client.provider(account.id), job.spec)
+            if self.client.provider(account.id).accepts(job.spec)
         ]
-        return dict(name=short(job.spec.name, 100), params=job.spec.params, accounts=accounts)
+        return dict(name=short(job.spec.name, NAME_CHARS), params=job.spec.params, accounts=accounts)
 
     def _account(self, job, account: str) -> dict:
         found = self.estimator.estimate(job, account)
@@ -221,8 +225,8 @@ class EstimateView:
             run=dict(seconds=round(found.seconds), low=round(found.low), high=round(found.high)),
             setup=round(found.setup),
             upload=round(found.upload),
-            start=clock(start),
-            finish=clock(start + found.total),
+            start=local_time(start, minutes=True),
+            finish=local_time(start + found.total, minutes=True),
             category=found.category,
             runs=found.runs,
             memory_peak=found.memory_peak,

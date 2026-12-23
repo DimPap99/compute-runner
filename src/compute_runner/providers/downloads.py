@@ -9,8 +9,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from ..runtime import safe_relative
-from ..store import atomic_write
+from ..files import atomic_write
+from ..runtime import MIB, safe_relative
 
 
 def _content_length(response):
@@ -29,7 +29,7 @@ def _content_length(response):
 def _checked_chunks(response, digest, expected):
     """Yield the body into digest; fail before the file is replaced if it was cut short."""
     size = 0
-    for chunk in response.iter_content(chunk_size=1024 * 1024):
+    for chunk in response.iter_content(chunk_size=MIB):
         digest.update(chunk)
         size += len(chunk)
         yield chunk

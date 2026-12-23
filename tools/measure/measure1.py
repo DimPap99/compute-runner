@@ -1,7 +1,11 @@
 """Store and agent timings on a copy of a queue (docs/measurements.md, "Data audit").
 
 Usage: python measure1.py STATE_DIR, a state directory holding a copy of the queue: the script
-writes to it (store.update, heartbeat). The run of 2026-12-22 used scratchpad/state.
+writes to it (store.update, heartbeat). The run of 2026-12-22 used scratchpad/state and measured
+HEAD a83f0a4.
+
+It does not run on today's code: JobRecord has had no last_polled_at since e917596, so the
+store.update that sets it is refused, and the heartbeat is no longer the store's (worker.WorkerFiles).
 """
 
 import json

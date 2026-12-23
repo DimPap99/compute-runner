@@ -12,10 +12,10 @@ from pathlib import Path
 import nbformat
 import pathspec
 
+from .files import atomic_write, json_bytes, sync_folder
 from .models import JobSpec
-from .runtime import MANIFEST, file_digest, json_digest, manifest_records, safe_relative, verify_files
+from .runtime import MANIFEST, MIB, file_digest, json_digest, manifest_records, safe_relative, verify_files
 from .security import SCREEN_VERSION, detected_secret, secret_filename
-from .store import atomic_write, json_bytes, sync_folder
 
 # The archive of every bundle; see BundleWriter.
 PAYLOAD = "payload.zip"
@@ -236,9 +236,14 @@ def snapshot_bundle(root: Path, files: list, bundle_root: Path, *, notebooks=Fal
     return BundleWriter(bundle_root, notebooks=notebooks, screen=screen).write(root, files)
 
 
+def bundles_dir(state_dir: Path) -> Path:
+    """Where the state directory keeps its bundles, a folder per digest."""
+    return state_dir / "bundles"
+
+
 def bundle_payload(state_dir: Path, digest: str) -> Path:
     """A saved bundle's archive: every file and the manifest, and the only copy the runner keeps."""
-    return state_dir / "bundles" / digest / PAYLOAD
+    return bundles_dir(state_dir) / digest / PAYLOAD
 
 
 def bundle_files(state_dir: Path, digest: str, names) -> dict[str, bytes]:
@@ -253,7 +258,7 @@ def bundle_manifest(state_dir: Path, digest: str) -> dict:
     The one copy of a bundle's file list: read from its archive, or from the manifest it kept when
     its archive was released.
     """
-    folder = state_dir / "bundles" / digest
+    folder = bundles_dir(state_dir) / digest
     try:
         return _archived_records(folder, digest)
     except FileNotFoundError:
@@ -264,9 +269,9 @@ def release_bundle(state_dir: Path, digest: str) -> int:
     """Delete a bundle's archive whose files can be made again from where they came; bytes freed.
 
     Only for bundles made from another job's downloaded outputs. The manifest stays, so that the
-    bundle can be rebuilt and checked to hold the same files (see Client).
+    bundle can be rebuilt and checked to hold the same files (see reruns.Reruns).
     """
-    folder = state_dir / "bundles" / digest
+    folder = bundles_dir(state_dir) / digest
     payload = folder / PAYLOAD
     size = payload.stat().st_size
     atomic_write(folder / RELEASED, _manifest_bytes(digest, _archived_records(folder, digest)))
@@ -380,7 +385,7 @@ class BundleWriter:
     def _stream(self, original: Path, output, name: str):
         digest, size, tail = hashlib.sha256(), 0, b""
         with original.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
+            while chunk := stream.read(MIB):
                 # A credential split between two chunks is still found in the previous chunk's tail.
                 self._check(tail + chunk, name)
                 digest.update(chunk)
@@ -430,7 +435,7 @@ def snapshot(spec: JobSpec, state_dir: Path, *, skip=()) -> dict:
         raise ValueError("The state directory must not be inside a source or input folder")
 
     def save(part, **options):
-        return snapshot_bundle(Path(part["root"]), part["files"], state_dir / "bundles", **options)
+        return snapshot_bundle(Path(part["root"]), part["files"], bundles_dir(state_dir), **options)
 
     return {key: plan[key] for key in ("kind", "single_file", "entrypoint", "module")} | {
         "source": save(plan, notebooks=True),

@@ -2,7 +2,7 @@
 
 Each tool is a thin call into AgentClient, made fresh for every call, so settings changed during a
 session (accounts, placement) apply, as they do for each CLI call. The errors the agent methods
-report (agent.ERRORS) come back as tool errors whose text is the message, in the terms of the
+report (providers.ERRORS) come back as tool errors whose text is the message, in the terms of the
 tool's definition (Berryman PDF p. 392); anything else is a bug and propagates. Account,
 credential, service, resolve and deleting cleanup operations are not tools at all.
 
@@ -27,9 +27,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .agent import ERRORS, AgentClient, error_message
+from .agent import AgentClient, error_message
 from .client import Client
 from .models import JobSpec, JobState
+from .providers import ERRORS
 from .workloads import workload_specs
 
 try:
@@ -379,7 +380,7 @@ def _answering(tool, state_dir):
     @functools.wraps(tool)
     def call(**arguments):
         try:
-            return tool(AgentClient(Client(state_dir=state_dir)), **arguments)
+            return tool(Client(state_dir=state_dir).agent(), **arguments)
         except ERRORS as error:
             return CallToolResult(
                 content=[TextContent(type="text", text=error_message(error))], is_error=True

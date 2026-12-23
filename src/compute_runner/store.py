@@ -3,163 +3,22 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import fcntl
-import json
-import logging
 import os
-import shutil
 import sqlite3
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .models import COLLECTED, MOVABLE, TERMINAL, BatchRecord, Config, JobRecord, slim_snapshot
-from .paths import application_dir, run_folder, run_number
-
-logger = logging.getLogger(__name__)
-LOW_DISK_FRACTION = 0.10
-# The version of Store._compact this queue's records went through.
-COMPACTED = 2
-DISK_WRITE_HEADROOM = 16 * 1024 * 1024
-_LOW_DISK_DEVICES = set()
-_LOW_DISK_LOCK = threading.Lock()
+from .models import COLLECTED, HALTED, MOVABLE, PENDING, TERMINAL, BatchRecord, JobRecord
+from .paths import run_folder, run_number
+from .schema import meta_value, migrate, vacuum
 
 
-def config_path() -> Path:
-    return application_dir("CONFIG") / "config.json"
-
-
-def try_lock(stream) -> bool:
-    """Take an exclusive lock without waiting; closing the file releases it."""
-    try:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except BlockingIOError:
-        return False
-
-
-def load_config() -> Config:
-    path = config_path()
-    return Config.model_validate_json(path.read_text()) if path.exists() else Config()
-
-
-def _disk_status(path: Path):
-    usage = shutil.disk_usage(path.parent)
-    device = path.parent.stat().st_dev
-    low = usage.total > 0 and usage.free / usage.total < LOW_DISK_FRACTION
-    with _LOW_DISK_LOCK:
-        warned = device in _LOW_DISK_DEVICES
-        if low:
-            _LOW_DISK_DEVICES.add(device)
-        else:
-            _LOW_DISK_DEVICES.discard(device)
-    if low and not warned:
-        logger.warning(
-            "Low disk space for %s: %.1f%% free (%s of %s bytes)",
-            path,
-            usage.free / usage.total * 100,
-            usage.free,
-            usage.total,
-        )
-    return usage
-
-
-def _require_disk_space(path: Path, required: int):
-    usage = _disk_status(path)
-    needed = required + DISK_WRITE_HEADROOM
-    if usage.free < needed:
-        raise OSError(
-            errno.ENOSPC,
-            f"Insufficient disk space: need {needed} bytes including write headroom, have {usage.free}",
-            str(path),
-        )
-    return usage
-
-
-def atomic_write(path: Path, data, *, check_space=False, expected_bytes=None):
-    """Privately replace path with bytes or byte chunks. A failure midway keeps the old file."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if expected_bytes is not None:
-        if type(expected_bytes) is not int or expected_bytes < 0:
-            raise ValueError("expected_bytes must be a nonnegative integer")
-        _require_disk_space(path, expected_bytes)
-    elif check_space:
-        _require_disk_space(path, 0)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("xb") as stream:
-            os.chmod(temporary, 0o600)
-            for chunk in [data] if isinstance(data, bytes) else data:
-                if check_space:
-                    _require_disk_space(path, len(chunk))
-                stream.write(chunk)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        sync_folder(path.parent)
-        if check_space or expected_bytes is not None:
-            _disk_status(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def sync_folder(folder: Path) -> None:
-    """Make a rename inside folder durable: the folder's entry, not only the file, reaches the disk."""
-    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def file_lock(path: Path):
-    """Hold an exclusive lock for a read-modify-write of path; other holders wait.
-
-    The lock is a separate hidden file beside path, so replacing path atomically keeps it valid.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(path.with_name(f".{path.name}.lock"), "a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
-
-
-def json_bytes(value) -> bytes:
-    """How the state directory writes JSON files: indented UTF-8."""
-    return json.dumps(value, indent=2, ensure_ascii=False).encode()
-
-
-def atomic_json(path: Path, value, *, if_changed=False) -> bool:
-    """Write value as JSON; with if_changed, only when the file holds something else. True when written."""
-    data = json_bytes(value)
-    if if_changed:
-        with contextlib.suppress(OSError):
-            if path.read_bytes() == data:
-                return False
-    atomic_write(path, data)
-    return True
-
-
-def compact_json(value, *, sort_keys=False) -> str:
-    """A record as the queue stores it: compact UTF-8, as pydantic writes it.
-
-    sort_keys makes it canonical, so equal values are equal text, as usage rows' params must be.
-    """
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
-
-
-def vacuum(db) -> None:
-    """Give the pages freed by deleted rows back to the file system.
-
-    Best effort: it needs the database to itself for a moment, and waits for other connections.
-    """
-    try:
-        db.execute("VACUUM")
-    except sqlite3.OperationalError as error:
-        logger.warning("Could not compact the queue database: %s", error)
+def _marks(values) -> str:
+    """SQL placeholders for values, as in IN (?,?,?)."""
+    return ",".join("?" * len(values))
 
 
 class Store:
@@ -168,127 +27,8 @@ class Store:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = root / "queue.sqlite3"
         self._local = threading.local()
-        self._migrate()
+        migrate(self)
         os.chmod(self.db, 0o600)
-
-    def _migrate(self):
-        """Create the schema, or upgrade an older one; a newer schema is refused."""
-        with self.connection() as db:
-            self._create(db)
-        with self.transaction(write=True) as db:
-            if "path" in {row[1] for row in db.execute("PRAGMA table_info(outputs)")}:
-                # Schema 5: a receipt's path follows from its name (see results.OutputSink.place).
-                db.execute("ALTER TABLE outputs DROP COLUMN path")
-            if "start_delay" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
-                # Schema 7; appended last, as in a new queue's table, so rows insert alike in both.
-                db.execute("ALTER TABLE usage ADD COLUMN start_delay REAL")
-        if int(self.meta("compacted", 0)) < COMPACTED:
-            self._compact()
-
-    @staticmethod
-    def _create(db):
-        """Create the tables and indexes a queue lacks, once its schema is known not to be newer.
-
-        Outside any transaction: executescript commits an open one before it runs (Python's
-        sqlite3), so the script that must be atomic begins and commits its own.
-        """
-        db.execute("PRAGMA journal_mode=WAL")
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT OR IGNORE INTO meta VALUES ('schema_version', '1');
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY, created REAL NOT NULL, state TEXT NOT NULL, record TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS job_state ON jobs(state, created);
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
-                timestamp REAL NOT NULL, state TEXT NOT NULL, detail TEXT
-            );
-        """)
-        version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-        # 3: job records name an account; 4: run folders, output receipts and dataset copies;
-        # 5: records without file lists, which older versions read; 6: usage history and machine
-        # profiles, and attempts that may be lost, which version 5 cannot load; 7: upload times and
-        # each run's start delay, for estimates (D-5), a usage column version 6 cannot insert
-        # into. Older versions must not open newer queues.
-        if version not in {"1", "2", "3", "4", "5", "6", "7"}:
-            raise RuntimeError(f"Unsupported state schema {version}; do not open with this version")
-        db.executescript("""
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS batches (
-                id TEXT PRIMARY KEY, created REAL NOT NULL,
-                request_key TEXT UNIQUE, fingerprint TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS batch_jobs (
-                batch_id TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, position INTEGER NOT NULL,
-                PRIMARY KEY (batch_id, position)
-            );
-            CREATE INDEX IF NOT EXISTS event_job ON events(job_id, id);
-            CREATE TABLE IF NOT EXISTS runs (
-                experiment TEXT NOT NULL, number INTEGER NOT NULL, job_id TEXT NOT NULL UNIQUE,
-                PRIMARY KEY (experiment, number)
-            );
-            CREATE TABLE IF NOT EXISTS outputs (
-                job_id TEXT NOT NULL, name TEXT NOT NULL,
-                bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (job_id, name)
-            );
-            CREATE TABLE IF NOT EXISTS dataset_copies (
-                source TEXT PRIMARY KEY, digest TEXT NOT NULL, bytes INTEGER NOT NULL,
-                created REAL NOT NULL
-            );
-            -- The worker selects by these every cycle; without them each selection parses every record.
-            CREATE INDEX IF NOT EXISTS job_download
-                ON jobs(state, IFNULL(json_extract(record,'$.download_state'),'pending'));
-            CREATE INDEX IF NOT EXISTS job_account ON jobs(lower(json_extract(record,'$.account')));
-            CREATE TABLE IF NOT EXISTS machines (
-                id INTEGER PRIMARY KEY, account TEXT NOT NULL, digest TEXT NOT NULL,
-                profile TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
-                UNIQUE (account, digest)
-            );
-            -- One row per attempt whose usage was downloaded. Rows outlive their job records,
-            -- because estimates need the history; the sample series stays in the run folder.
-            CREATE TABLE IF NOT EXISTS usage (
-                job_id TEXT NOT NULL, attempt INTEGER NOT NULL, account TEXT NOT NULL,
-                machine INTEGER REFERENCES machines(id), name TEXT NOT NULL, params TEXT NOT NULL,
-                source TEXT NOT NULL, pool TEXT NOT NULL, state TEXT NOT NULL, cause TEXT,
-                recorded_at REAL NOT NULL, seconds REAL, setup_seconds REAL, cpu_seconds REAL,
-                memory_peak INTEGER, gpu_memory_peak INTEGER, detail TEXT NOT NULL, start_delay REAL,
-                PRIMARY KEY (job_id, attempt)
-            );
-            CREATE INDEX IF NOT EXISTS usage_name ON usage(name, account);
-            -- Bundles each account holds, and how long making each available took (D-5).
-            CREATE TABLE IF NOT EXISTS uploads (
-                account TEXT NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL,
-                seconds REAL NOT NULL, recorded_at REAL NOT NULL, PRIMARY KEY (account, digest)
-            );
-            UPDATE meta SET value='7' WHERE key='schema_version';
-            COMMIT;
-        """)
-
-    @staticmethod
-    def meta_value(db, key, default=None):
-        row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row[0] if row else default
-
-    def _compact(self):
-        """Once per queue and compaction version, slim job records (see slim_snapshot).
-
-        1: input file lists, and each job's latest event only; 2: source file lists. The space
-        freed goes back to the file system. Records are edited as JSON, so one this version cannot
-        load is slimmed too.
-        """
-        with self.transaction(write=True) as db:
-            if int(self.meta_value(db, "compacted", 0)) < COMPACTED:
-                for job_id, text in db.execute("SELECT id,record FROM jobs").fetchall():
-                    record = json.loads(text)
-                    snapshot = record.get("snapshot", {})
-                    if (slim := slim_snapshot(snapshot)) is not snapshot:
-                        record["snapshot"] = slim
-                        db.execute("UPDATE jobs SET record=? WHERE id=?", (compact_json(record), job_id))
-                db.execute("DELETE FROM events WHERE id NOT IN (SELECT MAX(id) FROM events GROUP BY job_id)")
-                db.execute("INSERT OR REPLACE INTO meta VALUES ('compacted',?)", (str(COMPACTED),))
-        with self.connection() as db:
-            vacuum(db)
 
     @contextmanager
     def connection(self):
@@ -483,25 +223,13 @@ class Store:
 
     def meta(self, key, default=None):
         with self.connection() as db:
-            return self.meta_value(db, key, default)
+            return meta_value(db, key, default)
 
     def set_meta(self, key, value):
         """Save a setting of the queue; an unchanged value is not written again."""
         with self.connection() as db:
-            if self.meta_value(db, key) != str(value):
+            if meta_value(db, key) != str(value):
                 db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, str(value)))
-
-    @contextmanager
-    def download_claim(self, job_id):
-        """Yield whether this process may collect the job's outputs now; one collector per job.
-
-        A lock file in the state directory, released if the process dies. A shared database
-        could hold the same claim as a leased row.
-        """
-        folder = self.root / "jobs" / job_id
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with (folder / "download.lock").open("a+") as lock:
-            yield try_lock(lock)
 
     def batch(self, batch_id):
         with self.transaction() as db:
@@ -543,10 +271,10 @@ class Store:
             for job_id in job_ids:
                 if not db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone():
                     raise KeyError(f"No job {job_id}")
-            clauses.append("j.id IN (" + ",".join("?" for _ in job_ids) + ")")
+            clauses.append(f"j.id IN ({_marks(job_ids)})")
             args.extend(job_ids)
         if states is not None:
-            clauses.append("j.state IN (" + ",".join("?" for _ in states) + ")")
+            clauses.append(f"j.state IN ({_marks(states)})")
             args.extend(states)
         return " AND ".join(clauses) or "1", args
 
@@ -624,10 +352,10 @@ class Store:
         states, collected = sorted(TERMINAL), sorted(COLLECTED)
         with self.connection() as db:
             rows = db.execute(
-                f"SELECT record FROM jobs WHERE state IN ({','.join('?' * len(states))}) "
+                f"SELECT record FROM jobs WHERE state IN ({_marks(states)}) "
                 # Records saved before download states load as pending.
                 "AND IFNULL(json_extract(record,'$.download_state'),'pending') "
-                f"NOT IN ({','.join('?' * len(collected))}) ORDER BY created,id",
+                f"NOT IN ({_marks(collected)}) ORDER BY created,id",
                 [*states, *collected],
             ).fetchall()
         return [JobRecord.load(row[0]) for row in rows]
@@ -639,12 +367,12 @@ class Store:
         so replaying their request key is refused rather than run again. Their usage rows stay
         too: estimates need the history. See cleanup, "record".
         """
-        terminal = ",".join("?" * len(TERMINAL))
+        terminal = sorted(TERMINAL)
         removed = []
         with self.transaction(write=True) as db:
             for job_id in job_ids:
                 deleted = db.execute(
-                    f"DELETE FROM jobs WHERE id=? AND state IN ({terminal})", (job_id, *sorted(TERMINAL))
+                    f"DELETE FROM jobs WHERE id=? AND state IN ({_marks(terminal)})", (job_id, *terminal)
                 ).rowcount
                 if deleted:
                     db.execute("DELETE FROM events WHERE job_id=?", (job_id,))
@@ -672,14 +400,16 @@ class Store:
         Blocked jobs, jobs needing attention, failed downloads, and pending jobs another account
         could start (the failover policy asks first).
         """
+        halted, pending = sorted(HALTED), sorted(PENDING)
         where = (
-            "state IN ('blocked','needs_attention') OR json_extract(record,'$.download_state')='error' "
-            "OR (state IN ('queued','preparing') AND json_extract(record,'$.suggested_account') IS NOT NULL)"
+            f"state IN ({_marks(halted)}) OR json_extract(record,'$.download_state')='error' "
+            f"OR (state IN ({_marks(pending)}) AND json_extract(record,'$.suggested_account') IS NOT NULL)"
         )
         with self.transaction() as db:
-            total = db.execute(f"SELECT COUNT(*) FROM jobs WHERE {where}").fetchone()[0]
+            total = db.execute(f"SELECT COUNT(*) FROM jobs WHERE {where}", [*halted, *pending]).fetchone()[0]
             rows = db.execute(
-                f"SELECT record FROM jobs WHERE {where} ORDER BY created DESC,id DESC LIMIT ?", (limit,)
+                f"SELECT record FROM jobs WHERE {where} ORDER BY created DESC,id DESC LIMIT ?",
+                [*halted, *pending, limit],
             ).fetchall()
         return total, [JobRecord.load(row[0]) for row in rows]
 
@@ -687,10 +417,10 @@ class Store:
         """Each listed job's batch and its place there: {job ID: (batch ID, position)}."""
         if not job_ids:
             return {}
-        marks = ",".join("?" for _ in job_ids)
         with self.connection() as db:
             rows = db.execute(
-                f"SELECT job_id,batch_id,position FROM batch_jobs WHERE job_id IN ({marks})", list(job_ids)
+                f"SELECT job_id,batch_id,position FROM batch_jobs WHERE job_id IN ({_marks(job_ids)})",
+                list(job_ids),
             ).fetchall()
         return {job_id: (batch_id, position) for job_id, batch_id, position in rows}
 
@@ -755,18 +485,3 @@ class Store:
             job.attempts,
             job.finished_at,
         )
-
-    @contextmanager
-    def worker_lock(self):
-        with (self.root / "worker.lock").open("a+") as lock:
-            # Health probes hold this lock for an instant; do not mistake one for a worker.
-            for _ in range(20):
-                if try_lock(lock):
-                    break
-                time.sleep(0.05)
-            else:
-                raise RuntimeError("A worker already owns this state directory")
-            yield
-
-    def heartbeat(self, **extra):
-        atomic_json(self.root / "worker.json", dict(pid=os.getpid(), timestamp=time.time(), **extra))

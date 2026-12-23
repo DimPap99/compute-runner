@@ -9,14 +9,14 @@ from threading import Barrier
 import pytest
 from typer.testing import CliRunner
 
-from compute_runner import Account, AgentClient, Client, Config, JobSpec
+from compute_runner import Account, AgentClient, Client, JobSpec
 from compute_runner.cli import app
 from compute_runner.models import SshSettings
 from compute_runner.providers import RemoteError
 from compute_runner.store import Store
 from compute_runner.worker import Discovery, DiscoveryFile
 
-from conftest import FakeProvider, Machine, due, record_run
+from conftest import FakeProvider, Machine, due, make_config, record_run
 
 GIB = 2**30
 # Lines in each fake run log: more than any tail the log tests ask for.
@@ -356,41 +356,34 @@ def test_agent_bounds_fail_before_remote_access(setup, method, kwargs):
         getattr(client.agent(), method)(**kwargs)
 
 
-def test_cli_agent_batch_workflow_and_structured_errors(setup, tmp_path, monkeypatch):
+def test_cli_agent_batch_workflow_and_structured_errors(setup, tmp_path, cli):
     client, backend, spec = setup
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    cli.use(client)
     config = tmp_path / "batch.yaml"
     config.write_text(
         "jobs:\n  - source: hello.py\n  - source: hello.py\n    gpu: true\n    internet: true\n"
     )
-    runner = CliRunner()
-
-    def command(args, code=0):
-        result = runner.invoke(app, ["agent", *args])
-        assert result.exit_code == code, (result.output, result.exception)
-        return json.loads(result.stdout)
-
-    preview = command(["submit", str(config), "--request-key", "cli", "--dry-run"])
+    preview = cli("agent", "submit", config, "--request-key", "cli", "--dry-run")
     assert preview["total"] == 2 and preview["gpu_jobs"] == 1 and client.list() == []
-    first = command(["submit", str(config), "--request-key", "cli"])
+    first = cli("agent", "submit", config, "--request-key", "cli")
     assert first["total"] == 2 and not first["replayed"]
-    assert command(["submit", str(config), "--request-key", "cli"])["replayed"]
-    assert command(["status", "--batch", first["batch_id"]])["total"] == 2
+    assert cli("agent", "submit", config, "--request-key", "cli")["replayed"]
+    assert cli("agent", "status", "--batch", first["batch_id"])["total"] == 2
     job_id = first["jobs"][0]["id"]
-    assert command(["status", job_id[:12]])["total"] == 1
-    command(["submit", str(config), "--request-key", "cli", "--cpu"], code=1)
-    changed = command(["changes", "--batch", first["batch_id"], "--limit", "1"])
+    assert cli("agent", "status", job_id[:12])["total"] == 1
+    cli("agent", "submit", config, "--request-key", "cli", "--cpu", code=1)
+    changed = cli("agent", "changes", "--batch", first["batch_id"], "--limit", "1")
     assert changed["has_more"]
     client.worker().tick()
     assert len(backend.pushes) == 2
-    running_log = command(["logs", job_id])
+    running_log = cli("agent", "logs", job_id)
     assert running_log["text"] == "epoch 1\n" and running_log["live"]
-    assert command(["cancel", job_id])["jobs"][0]["reason"] == "Cancellation requested on kaggle:tester"
+    assert cli("agent", "cancel", job_id)["jobs"][0]["reason"] == "Cancellation requested on kaggle:tester"
     backend.cancel_error = ValueError("No session ID in this run's log yet")
-    assert "No session ID" in command(["cancel", first["jobs"][1]["id"]], code=1)["error"]
-    assert "error" in command(["status", "--limit", "101"], code=1)
-    assert "error" in command(["changes", "--batch", "unknown"], code=1)
-    assert "error" in command(["submit", str(config), "--request-key", "bad key"], code=1)
+    assert "No session ID" in cli("agent", "cancel", first["jobs"][1]["id"], code=1)["error"]
+    assert "error" in cli("agent", "status", "--limit", "101", code=1)
+    assert "error" in cli("agent", "changes", "--batch", "unknown", code=1)
+    assert "error" in cli("agent", "submit", config, "--request-key", "bad key", code=1)
     assert len(client.list()) == 2
 
 
@@ -424,36 +417,31 @@ def test_status_lists_the_newest_jobs_first_but_a_batch_in_order(setup):
     assert agent.status([latest.id])["jobs"][0]["id"] == latest.id
 
 
-def test_cli_reports_invalid_yaml_and_database_failures_as_json(setup, tmp_path, monkeypatch):
+def test_cli_reports_invalid_yaml_and_database_failures_as_json(setup, tmp_path, monkeypatch, cli):
     client, _, _ = setup
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    cli.use(client)
     broken = tmp_path / "broken.yaml"
     broken.write_text("jobs: [\n")
-    runner = CliRunner()
-    result = runner.invoke(app, ["agent", "submit", str(broken), "--request-key", "broken"])
-    assert result.exit_code == 1 and json.loads(result.stdout)["error"]
+    assert cli("agent", "submit", broken, "--request-key", "broken", code=1)["error"]
 
     def locked(**kwargs):
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(client.store, "page", locked)
-    result = runner.invoke(app, ["agent", "status"])
-    assert result.exit_code == 1 and json.loads(result.stdout)["error"] == "database is locked"
+    assert cli("agent", "status", code=1)["error"] == "database is locked"
 
 
 @pytest.mark.parametrize("agent_mode", [False, True])
-def test_cpu_override_clears_gpu_accelerator(setup, tmp_path, monkeypatch, agent_mode):
+def test_cpu_override_clears_gpu_accelerator(setup, tmp_path, cli, agent_mode):
     client, _, _ = setup
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    cli.use(client)
     config = tmp_path / "gpu.yaml"
     config.write_text("source: hello.py\ngpu: true\naccelerator: NvidiaTeslaT4\n")
     command = ["agent"] if agent_mode else ["--json"]
-    runner = CliRunner()
-    result = runner.invoke(app, [*command, "submit", str(config), "--request-key", "cpu", "--cpu"])
-    assert result.exit_code == 0, result.output
+    cli(*command, "submit", config, "--request-key", "cpu", "--cpu")
     job = client.list()[0]
     assert not job.spec.gpu and job.spec.accelerator is None
-    result = runner.invoke(
+    result = CliRunner().invoke(
         app,
         [
             *command,
@@ -493,8 +481,8 @@ def test_a_single_retry_key_from_before_bulk_retries_still_replays(setup):
     client, backend, spec = setup
     job = client.submit(spec)
     client.cancel(job.id)
-    first = client.retry_batch(job.id, request_key="retry-once")
-    assert client.retry_jobs([job.id], request_key="retry-once").id == first.id
+    first = client.retry(job.id, request_key="retry-once")
+    assert client.retry_jobs([job.id], request_key="retry-once").jobs[0].id == first.id
     with pytest.raises(ValueError, match="different request"):
         client.retry_jobs([job.id, job.id], request_key="retry-once")
 
@@ -545,13 +533,12 @@ def test_d12_a_batch_is_named_once_per_response_and_its_jobs_by_position(setup):
     assert changed["batch_id"] == second.id and "batch_id" not in changed["jobs"][0]
 
 
-def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tmp_path, cli):
     ssh = [
         Account(provider="ssh", user=name, gpu_limit=2, ssh=SshSettings(host=name, username="me"))
         for name in ("lab", "down", "new")
     ]
-    config = Config(accounts=[Account(user="tester"), *ssh], state_dir=tmp_path / "state", poll_seconds=1)
+    config = make_config(tmp_path, "tester", *ssh)
     lab, down, new = Machine(config.state_dir), FakeProvider(config.state_dir), Machine(config.state_dir)
     down.discovery_error = RemoteError("Cannot reach down.example")
     providers = {
@@ -606,12 +593,11 @@ def test_agent_machines_reports_each_ssh_machine_as_its_last_reading_found_it(tm
     live = client.agent().machines(live=True)["machines"]
     assert live[0]["memory_available"] == 2 * GIB and live[0]["checked_age_seconds"] == 0
     assert live[1]["error"] == "Cannot reach down.example"
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
-    result = CliRunner().invoke(app, ["agent", "machines"])
-    assert result.exit_code == 0 and json.loads(result.stdout)["machines"][0]["account"] == "ssh:lab"
+    cli.use(client)
+    assert cli("agent", "machines")["machines"][0]["account"] == "ssh:lab"
 
 
-def test_agent_logs_of_a_batch_are_short_tails_bounded_in_total(setup, monkeypatch):
+def test_agent_logs_of_a_batch_are_short_tails_bounded_in_total(setup, cli):
     client, backend, spec = setup
     fetched = []
 
@@ -645,9 +631,8 @@ def test_agent_logs_of_a_batch_are_short_tails_bounded_in_total(setup, monkeypat
     assert found["jobs"][2] == dict(id=waiting.id, name=waiting.spec.name, state="queued", log=None)
     page = agent.logs(batch_id=batch.id, limit=2)
     assert len(page["jobs"]) == 2 and page["next_offset"] == 2
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
-    failures = ["agent", "logs", "--batch", batch.id, "--state", "failed", "--tail", "2"]
-    [entry] = json.loads(CliRunner().invoke(app, failures).stdout)["jobs"]
+    cli.use(client)
+    [entry] = cli("agent", "logs", "--batch", batch.id, "--state", "failed", "--tail", "2")["jobs"]
     ref = client.get(failed.id).remote_ref
     assert entry["id"] == failed.id
     assert entry["log"] == f"{ref} line {LOG_LINES - 2}\n{ref} line {LOG_LINES - 1}\n"

@@ -13,22 +13,42 @@ from .. import runtime
 from ..bundle import bundle_files, bundle_manifest
 from ..models import JobRecord
 
+# A script project travels inside its Kaggle notebook when its files hold at most INLINE_SOURCE_BYTES
+# and their embedded form takes at most INLINE_JSON_CHARS, a margin below Kaggle's 1 MB source limit.
+INLINE_SOURCE_BYTES = 2_000_000
+INLINE_JSON_CHARS = 700_000
 
-def inline_project(snapshot: dict, state_dir: Path) -> dict | None:
-    """Embed a small script project within Kaggle's source-size limit.
+
+def _embedded(state_dir: Path, digest: str, *, compress: bool) -> tuple[list, dict[str, str]]:
+    """A source bundle's manifest records, and its files as base64 text, gzip-compressed first when
+    compress."""
+    files = bundle_manifest(state_dir, digest)
+    saved = bundle_files(state_dir, digest, files)
+    encoded = {
+        name: base64.b64encode(gzip.compress(data, mtime=0) if compress else data).decode()
+        for name, data in saved.items()
+    }
+    return files, encoded
+
+
+def inline_project(snapshot: dict, state_dir: Path) -> tuple[list, dict[str, str]] | None:
+    """Embed a small script project within Kaggle's source-size limit: its manifest records and its
+    compressed files (see _embedded), or None when it does not fit.
 
     Keep every snapshotted file and its hash. Large projects retain dataset
     transport; code-only projects need no asynchronous dataset creation.
     """
     source = snapshot["source"]
-    if snapshot.get("single_file") or snapshot.get("kind") != "script" or source["bytes"] > 2_000_000:
+    if (
+        snapshot.get("single_file")
+        or snapshot.get("kind") != "script"
+        or source["bytes"] > INLINE_SOURCE_BYTES
+    ):
         return None
-    files = bundle_manifest(state_dir, source["digest"])
-    saved = bundle_files(state_dir, source["digest"], files)
-    embedded = {name: base64.b64encode(gzip.compress(data, mtime=0)).decode() for name, data in saved.items()}
-    if len(json.dumps({"inline_gzip": embedded, "source_files": files})) > 700_000:
+    files, embedded = _embedded(state_dir, source["digest"], compress=True)
+    if len(json.dumps({"inline_gzip": embedded, "source_files": files})) > INLINE_JSON_CHARS:
         return None
-    return embedded
+    return files, embedded
 
 
 def launch_config(job: JobRecord, state_dir: Path, inputs: dict, **location) -> dict:
@@ -56,21 +76,14 @@ def launch_config(job: JobRecord, state_dir: Path, inputs: dict, **location) -> 
     )
     if snapshot["single_file"]:
         # Directory bundles carry their own manifest; only embedded files need their checksums here.
-        files = bundle_manifest(state_dir, source["digest"])
-        saved = bundle_files(state_dir, source["digest"], files)
-        config["source_files"] = files
-        if snapshot["kind"] == "notebook":
-            # Notebook cells are also in the launcher. Compress the preserved
-            # original so that embedding it does not double the kernel source
-            # past Kaggle's 1 MB limit. The runtime still verifies its bytes.
-            config["inline_gzip"] = {
-                name: base64.b64encode(gzip.compress(data, mtime=0)).decode() for name, data in saved.items()
-            }
-        else:
-            config["inline"] = {name: base64.b64encode(data).decode() for name, data in saved.items()}
-    elif (embedded := inline_project(snapshot, state_dir)) is not None:
-        config["source_files"] = bundle_manifest(state_dir, source["digest"])
-        config["inline_gzip"] = embedded
+        # Notebook cells are also in the launcher. Compress the preserved original so that embedding
+        # it does not double the kernel source past Kaggle's 1 MB limit. The runtime still verifies
+        # its bytes.
+        notebook = snapshot["kind"] == "notebook"
+        config["source_files"], encoded = _embedded(state_dir, source["digest"], compress=notebook)
+        config["inline_gzip" if notebook else "inline"] = encoded
+    elif (inlined := inline_project(snapshot, state_dir)) is not None:
+        config["source_files"], config["inline_gzip"] = inlined
     return config
 
 

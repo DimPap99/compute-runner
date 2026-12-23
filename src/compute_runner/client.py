@@ -2,47 +2,37 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 import uuid
 from pathlib import Path
 
-from .bundle import bundle_manifest, bundle_payload, describe, snapshot, snapshot_bundle
+from .agent import AgentClient
+from .bundle import describe, snapshot
 from .history import UsageHistory
-from .models import SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
+from .models import MOVABLE, SSH_PATH, BatchRecord, Config, JobRecord, JobSpec, input_reference
 from .providers import Provider, connect, safe_message
-from .results import derived_root, derived_source, experiment_dir, outputs_dir, verified_checkpoint
-from .runtime import file_digest, json_digest, safe_relative
-from .store import Store, load_config, try_lock
-from .worker import Worker, collect_outputs
+from .reruns import Reruns
+from .results import derived_source, experiment_dir
+from .runtime import json_digest, safe_relative
+from .store import Store
+from .worker import Worker, WorkerFiles, collect_outputs
 
-
-def resume_required(spec: JobSpec) -> JobSpec:
-    """The spec with --resume required, as a parameter, an argument, or appended."""
-    spec = spec.model_copy(deep=True)
-    if "resume" in spec.params:
-        spec.params["resume"] = "required"
-        return spec
-    for index, arg in enumerate(spec.args):
-        if arg == "--resume":
-            spec.args[index + 1 :] = ["required", *spec.args[index + 2 :]]
-            return spec
-        if arg.startswith("--resume="):
-            spec.args[index] = "--resume=required"
-            return spec
-    spec.args += ["--resume", "required"]
-    return spec
+# A wait fails once no worker has run for this long.
+WORKER_GONE_SECONDS = 30
+# How often a wait reads the queue, at most.
+WAIT_STEP_SECONDS = 2
 
 
 class Client:
     def __init__(self, *, config: Config | None = None, state_dir=None, providers=None):
         """providers optionally supplies ready Provider instances by account ID."""
-        self.config = (config or load_config()).model_copy(deep=True)
+        self.config = (config or Config.read()).model_copy(deep=True)
         if state_dir is not None:
             self.config.state_dir = Path(state_dir).expanduser().resolve()
         self.store = Store(self.config.state_dir)
         self.history = UsageHistory(self.store)
+        self.reruns = Reruns(self)
         self._providers: dict[str, Provider] = dict(providers or {})
 
     def provider(self, account: str | None = None) -> Provider:
@@ -57,7 +47,7 @@ class Client:
         """The files a submission would upload and its experiment folder; no remote calls."""
         spec = self._normalize(spec, self.config.account(account))
         self.provider(account).check(spec)
-        experiment = self._experiment(spec)
+        experiment = experiment_dir(spec, self.config)
         return describe(self._local(spec), skip=[experiment.parent]) | {"experiment_dir": str(experiment)}
 
     def draft(self, spec: JobSpec, plan: dict, account: str | None = None) -> JobRecord:
@@ -74,7 +64,7 @@ class Client:
             source=bundle(plan),
             inputs={alias: bundle(part) for alias, part in plan["inputs"].items()},
         )
-        return self._new_job(spec, saved, self.config.account(account).id, Path(plan["experiment_dir"]))
+        return JobRecord.new(spec, saved, self.config.account(account).id, Path(plan["experiment_dir"]))
 
     def _normalize(self, spec, account=None):
         """Absolute paths, job:ID inputs naming complete job IDs, and ssh inputs naming their machine.
@@ -114,13 +104,6 @@ class Client:
             elif reference[0] == "job":
                 inputs[alias] = derived_source(reference[1], self.get)
         return spec.model_copy(update={"inputs": inputs})
-
-    def _experiment(self, spec):
-        folder = experiment_dir(spec, self.config)
-        # Run folders would land in the source, and later snapshots would upload them.
-        if spec.source.is_dir() and spec.source.resolve() in {folder.parent.resolve(), folder.resolve()}:
-            raise ValueError("results_dir must not be the source folder itself or its experiment folder")
-        return folder
 
     @staticmethod
     def _intent(spec):
@@ -163,50 +146,39 @@ class Client:
         target = self.config.account(account).id
         self.check_batch_size(specs)
         normalized = [self._normalize(spec, self.config.account(target)) for spec in specs]
-        fingerprint = self._fingerprint(
-            {"submit": [self._intent(spec) for spec in normalized]}, request_key, account and target
+        intent = {"submit": [self._intent(spec) for spec in normalized]}
+        pinned = account is not None
+        return self._queue(
+            intent, request_key, account and target, lambda: self._snapshots(normalized, target, pinned)
         )
+
+    def _snapshots(self, specs, target, pinned) -> list[JobRecord]:
+        """New jobs of specs on target, each with its files snapshotted; every spec is checked first."""
+        for spec in specs:
+            self.provider(target).check(spec)
+        jobs = []
+        for spec in specs:
+            experiment = experiment_dir(spec, self.config)
+            saved = snapshot(self._local(spec), self.config.state_dir, skip=[experiment.parent])
+            jobs.append(JobRecord.new(spec, saved, target, experiment, pinned=pinned))
+        return jobs
+
+    def _queue(self, intent: dict, request_key, account, make_jobs) -> BatchRecord:
+        """The batch request_key already holds for intent, else one of make_jobs()'s jobs, which get
+        their run folders as it commits. account, when the request named one, is part of its intent.
+
+        make_jobs snapshots, so no job is exposed to the worker before every snapshot is made.
+        """
+        fingerprint = self._fingerprint(intent, request_key, account)
         previous = self.store.request(request_key, fingerprint)
         if previous is not None:
             return previous
-        for spec in normalized:
-            self.provider(target).check(spec)
-        # Snapshot everything before exposing any job to the worker.
-        jobs = []
-        for spec in normalized:
-            experiment = self._experiment(spec)
-            saved = snapshot(self._local(spec), self.config.state_dir, skip=[experiment.parent])
-            jobs.append(self._new_job(spec, saved, target, experiment, pinned=account is not None))
-        return self._add(jobs, request_key, fingerprint)
-
-    def _new_job(self, spec, saved, account, experiment, parent: JobRecord | None = None, *, pinned=False):
-        """A job for experiment; _add numbers its run folder when the batch commits.
-
-        pinned says the request named account, so placement never moves the job; a rerun of a
-        pinned parent stays pinned. A rerun of parent on its own account keeps the dataset copies
-        the user allowed there.
-        """
-        return JobRecord(
-            id=uuid.uuid4().hex,
-            spec=spec,
-            snapshot=saved,
-            account=account,
-            result_dir=experiment,
-            download_state="pending" if spec.auto_download else "disabled",
-            parent_id=parent and parent.id,
-            transfer=bool(parent and parent.transfer and parent.account == account),
-            pinned=pinned or bool(parent and parent.pinned),
-        )
-
-    def _add(self, jobs, request_key, fingerprint):
+        jobs = make_jobs()
         batch = BatchRecord(id=uuid.uuid4().hex, created_at=time.time(), jobs=jobs)
         experiments = {job.id: job.result_dir for job in jobs}
         return self.store.add_batch(
             batch, request_key=request_key, fingerprint=fingerprint, experiments=experiments
         )
-
-    def _same_experiment(self, job):
-        return job.result_dir.parent if job.run is not None else self._experiment(job.spec)
 
     def submit_many(
         self, specs: list[JobSpec], *, request_key: str | None = None, account: str | None = None
@@ -217,10 +189,8 @@ class Client:
     def batch(self, batch_id: str) -> BatchRecord:
         return self.store.batch(batch_id)
 
-    def agent(self):
+    def agent(self) -> AgentClient:
         """Bounded, JSON-serializable API for agents; no authentication on creation."""
-        from .agent import AgentClient
-
         return AgentClient(self)
 
     def get(self, job_id):
@@ -257,7 +227,7 @@ class Client:
             )
         updated = self.store.update(
             job_id,
-            expected={"queued", "preparing", "blocked"},
+            expected=MOVABLE,
             state="cancelled",
             finished_at=time.time(),
             wait_reason="Cancelled locally",
@@ -314,131 +284,21 @@ class Client:
             report["deleted"] = cleanup.delete(items)
         return report
 
-    def retry(self, job_id, *, request_key: str | None = None, account: str | None = None):
-        return self.retry_batch(job_id, request_key=request_key, account=account).jobs[0]
-
-    def retry_batch(self, job_id, *, request_key: str | None = None, account: str | None = None):
-        """Rerun a job's saved snapshot, on its account unless another is given."""
-        return self.retry_jobs([job_id], request_key=request_key, account=account)
+    def retry(self, job_id, *, request_key: str | None = None, account: str | None = None) -> JobRecord:
+        """Rerun a job's saved snapshot, on its account unless another is given (see Reruns)."""
+        return self.reruns.retry_jobs([job_id], request_key=request_key, account=account).jobs[0]
 
     def retry_jobs(
         self, job_ids, *, request_key: str | None = None, account: str | None = None
     ) -> BatchRecord:
-        """Rerun several jobs' saved snapshots as one batch, each on its account unless one is given.
+        """Rerun several jobs' saved snapshots as one batch, or none (see Reruns.retry_jobs)."""
+        return self.reruns.retry_jobs(job_ids, request_key=request_key, account=account)
 
-        Atomic: when one of them cannot be rerun, none is queued. A given account pins the reruns;
-        without one, each keeps its job's pin.
-        """
-        if not job_ids:
-            raise ValueError("Select at least one job to rerun")
-        explicit = account and self.config.account(account).id
-        # One job keeps the fingerprint single retries always had, so their keys still replay.
-        intent = {"retry": job_ids[0] if len(job_ids) == 1 else list(job_ids)}
-        fingerprint = self._fingerprint(intent, request_key, explicit)
-        previous = self.store.request(request_key, fingerprint)
-        if previous is not None:
-            return previous
-        jobs = [self._rerun(self.get(job_id), explicit) for job_id in job_ids]
-        return self._add(jobs, request_key, fingerprint)
-
-    def _rerun(self, job: JobRecord, account: str | None) -> JobRecord:
-        """A new job running a finished or blocked job's saved snapshot again."""
-        if job.outstanding:
-            raise ValueError(
-                f"An execution of {job.id} may still exist; resolve it before rerunning: {job.url}"
-            )
-        if not job.terminal and job.state != "blocked":
-            raise ValueError(f"Retry accepts a terminal or blocked job only; {job.id} is {job.state}")
-        self._check_saved(job)
-        target = account or self.config.account(job.account).id
-        self.provider(target).check(job.spec)
-        spec = job.spec.model_copy(deep=True)
-        return self._new_job(
-            spec, job.snapshot, target, self._same_experiment(job), job, pinned=bool(account)
-        )
-
-    def _check_saved(self, job):
-        """Make sure the job's saved bundles are there to run it again, rebuilding released ones."""
-        derived = job.derived_inputs
-        for bundle in [job.snapshot["source"], *job.snapshot["inputs"].values()]:
-            if bundle_payload(self.config.state_dir, bundle["digest"]).is_file():
-                continue
-            if bundle["digest"] not in derived:
-                raise ValueError("Saved bundle is missing; submit a new workload")
-            self._rebuild(job, bundle["digest"])
-
-    def _rebuild(self, job, digest):
-        """Make a released bundle again from the job outputs it came from (see bundle.release_bundle)."""
-        alias = next(alias for alias, bundle in job.snapshot["inputs"].items() if bundle["digest"] == digest)
-        reference = job.derived_inputs[digest]
-        found = derived_source(reference, self.get)
-        records = bundle_manifest(self.config.state_dir, digest)
-        try:
-            root = derived_root(found, records)
-        except (OSError, ValueError) as error:
-            raise ValueError(
-                f"Input {alias} came from job:{reference}, whose files changed since; submit a new workload"
-            ) from error
-        snapshot_bundle(root, list(records), self.config.state_dir / "bundles")
-
-    def continue_run(self, job_id, *, request_key: str | None = None, account: str | None = None):
-        return self.continue_batch(job_id, request_key=request_key, account=account).jobs[0]
-
-    def continue_batch(self, job_id, *, request_key: str | None = None, account: str | None = None):
-        """Resume a stopped resumable run from its last verified checkpoint as its experiment's next run.
-
-        Reuses the job's saved code and inputs, attaches its downloaded KGR_OUTPUT_DIR/checkpoints
-        as the input resume (only latest.json and the file it names), and passes --resume required.
-        Runs on the job's account unless another is given, which pins it; without one it keeps the
-        job's pin.
-        """
-        explicit = account and self.config.account(account).id
-        fingerprint = self._fingerprint({"continue": job_id}, request_key, explicit)
-        previous = self.store.request(request_key, fingerprint)
-        if previous is not None:
-            return previous
-        job = self.get(job_id)
-        if not job.terminal:
-            raise ValueError(f"Continue a run after it stops; this one is {job.state}")
-        if job.download_state != "complete":
-            raise ValueError(
-                f"Its outputs are not downloaded yet ({job.download_state}); wait until downloads is complete"
-            )
-        folder = outputs_dir(job) / "checkpoints"
-        checkpoint = verified_checkpoint(folder)
-        self._check_saved(job)
-        spec = resume_required(job.spec)
-        saved = dict(job.snapshot, inputs=dict(job.snapshot["inputs"]))
-        # The checkpoint replaces an input of that name in any casing; both would be KGR_INPUT_RESUME.
-        for alias in [alias for alias in spec.inputs if alias.upper() == "RESUME"]:
-            del spec.inputs[alias]
-            saved["inputs"].pop(alias, None)
-        spec.inputs["resume"] = Path(f"job:{job.id}/checkpoints")
-        target = explicit or self.config.account(job.account).id
-        self.provider(target).check(spec)
-        saved["inputs"]["resume"] = snapshot_bundle(
-            folder, ["latest.json", checkpoint], self.config.state_dir / "bundles"
-        )
-        new = self._new_job(spec, saved, target, self._same_experiment(job), job, pinned=bool(explicit))
-        return self._add([new], request_key, fingerprint)
-
-    def continue_lost(self, job_id) -> JobRecord:
-        """Continue a job whose run was lost, as the worker does with auto_continue on (D-10).
-
-        As continue_run, under the request key auto-continue:JOB, so asking again, such as after a
-        worker restart, replays the first continuation. A job that was itself resumed continues
-        only from a checkpoint other than the one it got, so runs lost before saving one are not
-        continued in a loop.
-        """
-        job = self.get(job_id)
-        resumed = [bundle for alias, bundle in job.snapshot["inputs"].items() if alias.upper() == "RESUME"]
-        if resumed:
-            folder = outputs_dir(job) / "checkpoints"
-            name = verified_checkpoint(folder)
-            earlier = bundle_manifest(self.config.state_dir, resumed[0]["digest"]).get(name)
-            if earlier is not None and earlier["sha256"] == file_digest(folder / name):
-                raise ValueError(f"It saved no checkpoint since it was resumed from {name}")
-        return self.continue_run(job_id, request_key=f"auto-continue:{job_id}")
+    def continue_run(
+        self, job_id, *, request_key: str | None = None, account: str | None = None
+    ) -> JobRecord:
+        """Resume a stopped resumable run from its last verified checkpoint (see Reruns.continue_job)."""
+        return self.reruns.continue_job(job_id, request_key=request_key, account=account).jobs[0]
 
     def move(self, job_id, account: str, *, transfer: bool = False) -> JobRecord:
         """Place a job that has not been submitted on another configured account, and pin it there.
@@ -490,7 +350,7 @@ class Client:
     def wait_many(self, job_ids=None, *, batch_id=None, timeout=None, downloads=True):
         """Wait until every selected job settles or timeout passes; return (jobs, all_settled).
 
-        Tolerates a worker restart, but fails once no worker has run for 30 seconds.
+        Tolerates a worker restart, but fails once no worker has run for WORKER_GONE_SECONDS.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         watch = self._worker_watch()
@@ -502,10 +362,12 @@ class Client:
             if deadline is not None and now >= deadline:
                 return jobs, False
             watch()
-            time.sleep(min(2, self.config.poll_seconds, deadline - now if deadline else 2))
+            step = min(WAIT_STEP_SECONDS, self.config.poll_seconds)
+            time.sleep(min(step, deadline - now) if deadline else step)
 
     def _worker_watch(self):
-        """A check to call while waiting on the worker: it raises once no worker has run for 30 seconds."""
+        """A check to call while waiting on the worker: it raises once no worker has run for
+        WORKER_GONE_SECONDS."""
         stopped_since = None
 
         def check():
@@ -513,7 +375,7 @@ class Client:
             now = time.monotonic()
             if self.worker_health()["running"]:
                 stopped_since = None
-            elif now - (stopped_since := stopped_since or now) >= 30:
+            elif now - (stopped_since := stopped_since or now) >= WORKER_GONE_SECONDS:
                 raise RuntimeError(
                     "No worker is running. Start compute-runner service start or compute-runner worker run"
                 )
@@ -530,7 +392,7 @@ class Client:
         # A submitting job already names its run, which may not exist until the provider accepts it.
         while follow and job.state in {"queued", "preparing", "submitting"}:
             watch()
-            time.sleep(min(2, self.config.poll_seconds))
+            time.sleep(min(WAIT_STEP_SECONDS, self.config.poll_seconds))
             job = self.get(job_id)
         if not job.remote_ref:
             raise ValueError(f"This job has not been submitted yet ({job.state})")
@@ -551,17 +413,8 @@ class Client:
         return {item.id: self.provider(item.id).quota() for item in self.config.accounts}
 
     def worker(self):
-        return Worker(self.config, self.provider, self.store, continue_lost=self.continue_lost)
+        return Worker(self.config, self.provider, self.store, continue_lost=self.reruns.continue_lost)
 
     def worker_health(self):
-        path = self.config.state_dir / "worker.json"
-        try:
-            info = json.loads(path.read_text()) if path.exists() else {}
-        except (ValueError, OSError):
-            info = {}
-        with (self.config.state_dir / "worker.lock").open("a+") as lock:
-            running = not try_lock(lock)
-        return info | {
-            "running": running,
-            "heartbeat_age_seconds": time.time() - info["timestamp"] if "timestamp" in info else None,
-        }
+        """The worker's last heartbeat, whether one holds the queue now, and the heartbeat's age."""
+        return WorkerFiles(self.config.state_dir).health()

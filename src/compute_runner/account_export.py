@@ -20,11 +20,12 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import Field, model_validator
 
-from .credentials import FIELDS, imported_key_path, login_secrets, save_secrets
+from .credentials import imported_key_path, login_secrets, save_secrets
+from .files import atomic_write, json_bytes
 from .models import Account, Model
-from .providers.ssh import exported_host_keys
+from .providers import adapter
+from .providers.ssh_connection import exported_host_keys
 from .security import ACCOUNT_EXPORT_FORMAT as FORMAT
-from .store import atomic_write, json_bytes
 
 VERSION = 1
 # 128 * n * r bytes of memory (128 MiB) and a fraction of a second for each passphrase tried.
@@ -43,13 +44,15 @@ class ExportedAccount(Model):
 
     @model_validator(mode="after")
     def provider_fields(self):
-        provider = self.account.provider
-        allowed = FIELDS[provider] - {"key"} | {"private_key"} if provider == "ssh" else FIELDS[provider]
+        ssh = self.account.ssh  # Accounts with SSH settings have a key file and host keys.
+        allowed = adapter(self.account.provider).secret_fields
+        if ssh:
+            allowed = allowed - {"key"} | {"private_key"}
         if unknown := set(self.secrets) - allowed:
             raise ValueError(f"{self.account.id} has unknown secrets: {', '.join(sorted(unknown))}")
-        if self.host_keys and provider != "ssh":
+        if self.host_keys and not ssh:
             raise ValueError(f"{self.account.id} is not an SSH machine and has no host keys")
-        if self.jump_host_keys and not (provider == "ssh" and self.account.ssh.jump):
+        if self.jump_host_keys and not (ssh and ssh.jump):
             raise ValueError(f"{self.account.id} has no jump host, so no jump host keys")
         return self
 
@@ -70,7 +73,7 @@ def exported(account: Account) -> ExportedAccount:
     """An account as an export holds it: settings without this computer's paths, and the secrets."""
     try:
         secrets = dict(login_secrets(account))
-        if account.provider == "ssh" and "key" in secrets:
+        if account.ssh and "key" in secrets:
             key = Path(secrets.pop("key")).expanduser().read_bytes()
             secrets["private_key"] = base64.b64encode(key).decode()
     except (OSError, ValueError) as error:  # Messages name the file, never its contents.
@@ -78,7 +81,7 @@ def exported(account: Account) -> ExportedAccount:
     # The files an older configuration names are read into secrets above.
     settings = account.model_dump(exclude={"credentials": True, "ssh": {"key", "password_file"}})
     keys = {}
-    if account.provider == "ssh":
+    if account.ssh:
         keys = {
             "host_keys": exported_host_keys(account),
             "jump_host_keys": exported_host_keys(account, jump=True),

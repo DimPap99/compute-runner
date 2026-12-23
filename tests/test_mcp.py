@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from compute_runner import mcp_server
 from compute_runner.cli import app
-from compute_runner.store import config_path
+from compute_runner.paths import config_path
 
 from conftest import make_config
 
@@ -48,7 +48,6 @@ def listed(server):
 @pytest.fixture
 def queue(tmp_path, monkeypatch):
     """A queue with a configured account and one submitted job, in folders of the test's own."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
     config = make_config(tmp_path, "tester")
     config_path().parent.mkdir(parents=True)

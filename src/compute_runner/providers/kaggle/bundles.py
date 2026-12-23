@@ -10,12 +10,15 @@ import time
 import requests
 
 from ...bundle import PAYLOAD, bundle_payload
-from ...store import atomic_json
+from ...files import atomic_json
+from ...runtime import read_json
 from .. import RemoteError, classify, http_code, remote_error, short
 from ..base import Artifact
 from .client import utc
 
 PREFIX = "kgr-b-"
+# Kaggle's answer to a bundle's last creation, in its uploads folder (see _save_receipts).
+CREATE_RECEIPT = "create-receipt.json"
 # Failures a diagnostic records beside its row instead of raising.
 DIAGNOSTIC_ERRORS = (RemoteError, requests.RequestException, ValueError, KeyError, TypeError)
 
@@ -101,8 +104,8 @@ class BundleDatasets:
         return False
 
     def _accepted_earlier(self, ref: str, digest: str) -> bool:
-        for path in (self._accepted_path(digest), self._folder(digest) / "create-receipt.json"):
-            receipt = _read_json(path)
+        for path in (self._accepted_path(digest), self._folder(digest) / CREATE_RECEIPT):
+            receipt = _receipt(path)
             if (
                 receipt.get("ref", "").lower() == ref.lower()
                 and str(receipt.get("status", "")).lower() == "ok"
@@ -119,18 +122,22 @@ class BundleDatasets:
         except Exception as error:
             raise remote_error(error) from error
 
-    def _owned(self, ref: str, *, pages: int | None = None):
-        """This account's dataset named ref, from its listing; None if absent from the pages read."""
+    def _datasets(self, *, pages: int | None = None, **query):
+        """This account's datasets from Kaggle's listing, page by page until an empty page or the
+        pages-th; query adds its search."""
         page = 1
         while pages is None or page <= pages:
-            rows = self.api.dataset_list(mine=True, page=page)
+            rows = self.api.dataset_list(mine=True, page=page, **query)
             if not rows:
-                return None
-            for row in rows:
-                if row is not None and (row.ref or "").lower() == ref.lower():
-                    return row
+                return
+            yield from (row for row in rows if row is not None)
             page += 1
-        return None
+
+    def _owned(self, ref: str, *, pages: int | None = None):
+        """This account's dataset named ref, from its listing; None if absent from the pages read."""
+        return next(
+            (row for row in self._datasets(pages=pages) if (row.ref or "").lower() == ref.lower()), None
+        )
 
     def _create(self, ref: str, digest: str) -> str | None:
         folder = self._stage(ref, digest)
@@ -168,7 +175,7 @@ class BundleDatasets:
         """Record Kaggle's answer to a creation; True when Kaggle accepted it, which is never repeated."""
         receipt = {"ref": ref, "created_at": time.time()}
         receipt |= {key: getattr(response, key, None) for key in ("status", "error", "url")}
-        atomic_json(self._folder(digest) / "create-receipt.json", receipt)
+        atomic_json(self._folder(digest) / CREATE_RECEIPT, receipt)
         accepted = str(receipt["status"]).lower() == "ok" and not receipt["error"]
         if accepted:
             atomic_json(self._accepted_path(digest), receipt)
@@ -209,7 +216,7 @@ class BundleDatasets:
         row = {"alias": alias, "ref": ref}
         if bundle:
             row["bundle_bytes"] = bundle.get("bytes")
-            receipt = _read_json(self._folder(bundle["digest"]) / "create-receipt.json")
+            receipt = _receipt(self._folder(bundle["digest"]) / CREATE_RECEIPT)
             if receipt.get("ref", "").lower() == _dataset(ref).lower():
                 row["create_receipt"] = receipt
         row |= self._state(_dataset(ref))
@@ -237,16 +244,14 @@ class BundleDatasets:
         return {"inventory": {name: short(getattr(row, name, None)) for name in fields}} if row else {}
 
     def artifacts(self) -> list[Artifact]:
-        found, page = [], 1
-        while rows := self.api.dataset_list(mine=True, search=PREFIX, page=page):
-            for row in rows:
-                slug = (row.ref or "").partition("/")[2] if row is not None else ""
-                if slug.startswith(PREFIX):
-                    updated = row.last_updated
-                    modified = utc(updated).timestamp() if updated else None
-                    digest = slug.removeprefix(PREFIX)
-                    found.append(Artifact("dataset", row.ref, row.total_bytes, modified, digest=digest))
-            page += 1
+        found = []
+        for row in self._datasets(search=PREFIX):
+            slug = (row.ref or "").partition("/")[2]
+            if slug.startswith(PREFIX):
+                updated = row.last_updated
+                modified = utc(updated).timestamp() if updated else None
+                digest = slug.removeprefix(PREFIX)
+                found.append(Artifact("dataset", row.ref, row.total_bytes, modified, digest=digest))
         return found
 
     def delete(self, ref: str) -> None:
@@ -271,8 +276,8 @@ class BundleDatasets:
         self._pinned.pop(ref.lower(), None)
         prefix = ref.partition("/")[2].removeprefix(PREFIX)
         for folder in (self.provider.state_dir / "uploads").glob(prefix + "*"):
-            for path in (self._accepted_path(folder.name), folder / "create-receipt.json"):
-                if str(_read_json(path).get("ref", "")).lower() == ref.lower():
+            for path in (self._accepted_path(folder.name), folder / CREATE_RECEIPT):
+                if str(_receipt(path).get("ref", "")).lower() == ref.lower():
                     path.unlink(missing_ok=True)
 
 
@@ -281,9 +286,7 @@ def _dataset(ref: str) -> str:
     return "/".join(ref.split("/")[:2])
 
 
-def _read_json(path) -> dict:
-    try:
-        value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
+def _receipt(path) -> dict:
+    """A saved receipt; {} when it is missing, damaged or not an object."""
+    value = read_json(path, {})
     return value if isinstance(value, dict) else {}

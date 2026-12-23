@@ -440,3 +440,27 @@ An independent review of the whole build (`a83f0a4..33a5cdf`) checked it against
 ## Second review of the whole code (2026-12-23)
 An independent review of the whole code at `aeddeef`, for modularity, DRY, SOLID, compact classes and readability, found 1 important, 11 moderate and 13 minor findings (Q-1 to Q-25).
 - **Q-1, fixed at once.** Whether a released archive could be rebuilt was decided twice: in `Client` (`_job_output`, `_rebuild`) and again in `Retention._remakeable`. The two disagreed: the release did not require the source job's downloads to be complete, while a rebuild does. `results.derived_source` is now the one rule for where a `job:` input's files are; new inputs, rebuilds and the release all use it. The D-13 test was extended and renamed `test_d13_an_archive_stays_while_a_rebuild_from_its_run_folder_would_be_refused`; it fails under the old rule (verified).
+- **The other 24, fixed at the owner's word ("fix everything").** Behaviour is unchanged except where noted.
+  - **Modules (Q-3, Q-4, Q-5, Q-7).**
+    - `files.py` holds the state directory's file primitives (atomic writes, durable renames, locks, JSON), so the adapters no longer import the queue module. `paths.config_path` names the configuration file, and `Config.read()` loads it.
+    - `schema.py` holds the queue's schema and migrations, `Store` keeps connections, transactions and the queue's tables (608 → 464 lines), and `worker/state_files.WorkerFiles` owns the worker's lock, heartbeat and download claims, including the health reading `Client` did itself.
+    - `providers/ssh_connection.py` holds host keys and `SshConnection`. `RemoteHelper` in `ssh.py` owns the work directory, helper calls and uploads. `SshProvider` keeps the contract (438 → 321 lines).
+  - **Compact `Client` (Q-6).** Retries and continuations are `reruns.Reruns` (`Client` 530 → 394 lines). One `Client._queue` does the fingerprint, replay and commit for submissions and reruns alike. `JobRecord.new` builds a job record. `retry_batch` and `continue_batch` are removed (API change); `retry_jobs` and its continue counterpart remain. Request-key fingerprints are unchanged, so earlier keys still replay.
+  - **Open/closed (Q-2).** Each adapter class declares what the front ends show: `title`, `secret_fields`, `reference_form`, `gpu_time_limited`, `default_login` (declared on `Provider`, read through `providers.adapter()` without loading paramiko or the Kaggle SDK). `PROVIDERS` comes from the `Literal`.
+  - **One rule each (Q-8 to Q-11, Q-18, Q-21, Q-25).**
+    - `Provider.logs()`/`live_log()` redact once in the base class.
+    - `Discovery` extends `Inventory`.
+    - `results.py` owns the run-folder layout (`JobRecord.legacy_folder`, `run_dir`, `record_provenance`).
+    - `credentials` has one ordered login source. An old config naming both a key and a password file now shows the password file in `doctor` and export, which is what the login uses; a new test covers it.
+    - One `runtime.read_json`.
+    - `Provider.accepts(spec)`.
+    - One `results.local_time` for times shown.
+    - `ERRORS` beside `safe_message`.
+    - `Provider.attached_inputs` beside `bundled_inputs`, with no callback seam.
+    - The `client` ↔ `agent` import cycle is gone: `AgentClient()` without a client is removed, and `Client.agent()` remains.
+  - **Readability (Q-16, Q-17, Q-19, Q-20, Q-22 to Q-24).** Named constants replace the magic numbers (timeouts, MiB, a day, back-off, name length, Kaggle's inline limits). Literals that restated `MOVABLE`, `COLLECTED`, `HALTED`, `PENDING` and `POOLS` are replaced, and `bundles_dir()` names the bundle folder. The Kaggle adapter has one paginating generator each for notebooks and datasets. The `AgentClient` helpers and the CLI options are each declared once. Two agent error texts now read "must be an integer of at least 0".
+  - **Tests (Q-12 to Q-15).** One `cli` fixture and an autouse configuration-folder fixture replace the per-file scaffolding. `finish` and `finished_long_ago` live once in `conftest.py`, and the Kaggle bundle tests share three helpers. Two tests were added (`test_logs_leave_every_provider_redacted`, the login-source case), and none were renamed or removed.
+  - **Left.**
+    - Reading a Kaggle adapter attribute imports `requests` (not the Kaggle SDK); making it lazy in `providers/kaggle/` was outside the findings.
+    - The `tools/measure/` scripts name the commit they measured; `measure1.py` and `measure2.py` no longer run on today's code, as their docstrings say.
+    - Older records above keep the names of their time.

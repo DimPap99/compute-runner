@@ -8,8 +8,9 @@ from pathlib import Path
 import typer
 
 from ..client import Client
+from ..files import atomic_json, file_lock
 from ..models import Config, checked_states
-from ..store import atomic_json, config_path, file_lock
+from ..paths import config_path
 from .output import Output
 
 

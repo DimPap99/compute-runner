@@ -66,8 +66,7 @@ Path(os.environ["KGR_OUTPUT_DIR"], "data.json").write_text(json.dumps({"csv_line
 
 
 @pytest.fixture
-def live(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def live(tmp_path):
     config = Config(
         accounts=[Account(user=ACCOUNT, credentials=Path(os.environ["KGR_TEST_KAGGLE_CREDENTIALS"]))],
         state_dir=tmp_path / "state",

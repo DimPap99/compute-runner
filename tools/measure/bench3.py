@@ -1,4 +1,7 @@
-"""Slowest secret patterns (docs/measurements.md, "Data audit"). Usage: python bench3.py"""
+"""Slowest secret patterns (docs/measurements.md, "Data audit"). Usage: python bench3.py
+
+It measured HEAD a83f0a4.
+"""
 
 import os
 import time

@@ -15,13 +15,14 @@ Ruff enforces PEP 8 (pycodestyle), bugbear checks, import order and a McCabe com
 | Where | What |
 | --- | --- |
 | `models.py` | Job specifications and records, and job lifecycle rules (`JobRecord.outstanding`, `movable`, `settled()`, `pool`) |
-| `store.py` | The queue database: transactions, filters, each job's latest event, and removing finished jobs' records |
+| `store.py`, `schema.py` | The queue database: transactions, filters, each job's latest event, and removing finished jobs' records; and its schema (every table, the usage history's too), migrations and the one-time compaction of records |
+| `files.py`, `paths.py` | Writing the runner's own files safely (atomic replacement, durable renames, locks, JSON), and where its folders and configuration file are |
 | `history.py`, `estimates.py` | The usage history in the same database (`UsageHistory`: what runs measured, machine profiles, upload times), and the estimates made from it |
-| `client.py`, `agent.py` | The Python API, and its bounded JSON form for agents |
+| `client.py`, `reruns.py`, `agent.py` | The Python API, its retries and continuations (`Reruns`), and its bounded JSON form for agents |
 | `credentials.py`, `account_export.py` | The credentials file, and the passphrase-encrypted account exports that move accounts between computers |
 | `views.py`, `logcache.py`, `cleanup.py` | Read views across accounts (capacity and estimates), the log cache, and cleanup planning |
-| `worker/` | The scheduler, one class per responsibility: `capacity` (the admission rule, shared with the views), `datasets`, `preparation`, `submission`, `polling`, `dispatch`, `downloads`, `retention` (the daily cleanup when `retention_days` is set), and `loop` (the `Worker`) |
-| `providers/` | `base.Provider` and the adapters: `kaggle/` (client, bundles, notebooks, provider) and `ssh.py` (`SshProvider`, over an `SshConnection`: logins, jump host, host keys, commands and SFTP) with its remote helper `ssh_remote.py` |
+| `worker/` | The scheduler, one class per responsibility: `capacity` (the admission rule, shared with the views), `datasets`, `preparation`, `submission`, `polling`, `dispatch`, `downloads`, `retention` (the daily cleanup when `retention_days` is set), `state_files` (`WorkerFiles`: the worker's lock, heartbeat and health, and the claims on downloads), and `loop` (the `Worker`) |
+| `providers/` | `base.Provider` and the adapters: `kaggle/` (client, bundles, notebooks, provider) and `ssh.py` (`SshProvider`, and `RemoteHelper`: the work directory, the calls to its helper `ssh_remote.py` and uploads into it), over `ssh_connection.py` (`SshConnection`: logins, jump host, host keys, commands and SFTP) |
 | `cli/` | The command line by topic, the agent commands (`cli/agent.py`), and shared options and output |
 | `runtime.py` | The standard-library bootstrap copied into every launch package, with the usage sampler and the readers of `/proc` and `nvidia-smi` that the SSH helper shares |
 | `tools/measure/` | The benchmark scripts behind the figures in `docs/measurements.md` |
@@ -30,7 +31,7 @@ Tests use a Kaggle adapter with simulated network calls and local execution of g
 
 ### Adding a provider
 
-The queue talks to providers only through the abstract `Provider` class in `src/compute_runner/providers/base.py`, one instance per account. An adapter subclasses it and gets one entry in `ADAPTERS` in `providers/__init__.py`, which `connect()` looks up by `Account.provider`. The base class supplies launch naming (`launch_name`), attempt folders (`attempt_folder`) and the inputs that travel as bundles (`bundled_inputs`). An adapter implements:
+The queue talks to providers only through the abstract `Provider` class in `src/compute_runner/providers/base.py`, one instance per account. An adapter subclasses it and gets one entry in `ADAPTERS` in `providers/__init__.py`, which `adapter()` and `connect()` look up by `Account.provider`, and its name in `models.ProviderName`. Its class attributes say what the front ends show for its accounts, read without connecting: `title`, `secret_fields` (its entry in the credentials file), `reference_form` (its dataset references), `gpu_time_limited` and `default_login`. Its own settings and command-line options are declared in `models` and `cli/accounts.py`. The base class supplies launch naming (`launch_name`), attempt folders (`attempt_folder`), the inputs that travel as bundles (`bundled_inputs`) and those attached directly (`attached_inputs`), and `logs` and `live_log`, which redact what the adapter reads. An adapter implements:
 
 | Method | Contract |
 | --- | --- |
@@ -42,7 +43,7 @@ The queue talks to providers only through the abstract `Provider` class in `src/
 | `submit(job)` | Launch the staged attempt; raise `RemoteError` with `definitive=True` only when nothing was launched |
 | `status(ref)` | Return a state of `queued`, `running`, `cancelling`, `succeeded`, `failed`, or `cancelled` (or `None`), the raw provider state, and an error |
 | `download(ref, sink)` | Give the run's log and files to an output sink, which decides what to fetch and where it goes |
-| `url`, `cancel`, `active_runs`, `quota`, `logs`, `live_log` | Links, cancellation, capacity discovery, quota (GPU `available_seconds: None` means no time limit), and logs |
+| `url`, `cancel`, `active_runs`, `quota`, `_logs`, `_live_log` | Links, cancellation, capacity discovery, quota (GPU `available_seconds: None` means no time limit), and logs as the provider holds them |
 
 Hooks with defaults, which an adapter overrides where its provider can do more:
 

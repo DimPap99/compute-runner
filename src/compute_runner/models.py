@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import re
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ByteSize, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from .paths import application_dir
+from .paths import application_dir, config_path
 from .security import validate_nonsecret_env
 
 # Validation context of records read back from the state directory; see Model.
@@ -39,7 +40,9 @@ class Model(BaseModel):
         return cls.model_validate_json(text, context=SAVED)
 
 
-PROVIDERS = ("kaggle", "ssh")
+# Each provider has an adapter (providers.ADAPTERS).
+ProviderName = Literal["kaggle", "ssh"]
+PROVIDERS = get_args(ProviderName)
 Pool = Literal["cpu", "gpu"]
 # An input value naming data that is not a local path: another job's outputs, or a provider dataset.
 _REFERENCE = re.compile(rf"^(job|{'|'.join(PROVIDERS)}):(.+)$")
@@ -213,7 +216,7 @@ class SshSettings(Model):
 class Account(Model):
     """One set of credentials on one provider. Provider-specific limits are checked by its adapter."""
 
-    provider: Literal["kaggle", "ssh"] = "kaggle"
+    provider: ProviderName = "kaggle"
     # The account's name: the Kaggle username, or a name chosen for an SSH machine.
     user: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     # An older configuration's credentials file for this account; account add now saves secrets in
@@ -302,6 +305,12 @@ class Config(Model):
         if self.results_dir is not None:
             self.results_dir = self.results_dir.expanduser().absolute()
         return self
+
+    @classmethod
+    def read(cls) -> Config:
+        """The saved configuration (paths.config_path), or the defaults when there is none."""
+        path = config_path()
+        return cls.model_validate_json(path.read_text()) if path.exists() else cls()
 
     def account(self, account_id: str | None = None) -> Account:
         """The named account, or the default one."""
@@ -452,6 +461,26 @@ class JobRecord(Model):
             ]
         return data
 
+    @classmethod
+    def new(cls, spec: JobSpec, snapshot: dict, account: str, experiment: Path, parent=None, *, pinned=False):
+        """A new job of the experiment folder, whose run folder is numbered when its batch commits.
+
+        pinned says the request named account, so placement never moves the job; a rerun of a
+        pinned parent stays pinned. A rerun of parent on its own account keeps the dataset copies
+        the user allowed there.
+        """
+        return cls(
+            id=uuid.uuid4().hex,
+            spec=spec,
+            snapshot=snapshot,
+            account=account,
+            result_dir=experiment,
+            download_state="pending" if spec.auto_download else "disabled",
+            parent_id=parent and parent.id,
+            transfer=bool(parent and parent.transfer and parent.account == account),
+            pinned=pinned or bool(parent and parent.pinned),
+        )
+
     @property
     def remote_ref(self) -> str | None:
         """The latest attempt's remote run, unless it has none left to follow (see ENDED)."""
@@ -478,6 +507,12 @@ class JobRecord(Model):
     def collected(self) -> bool:
         """It finished and its outputs are saved, or not wanted: nothing more comes from it."""
         return self.terminal and self.download_state in COLLECTED
+
+    @property
+    def legacy_folder(self) -> bool:
+        """It was saved before run folders: its result_dir is results/ID in the state directory
+        (see results.run_dir)."""
+        return self.run is None
 
     @property
     def derived_inputs(self) -> dict[str, str]:
@@ -521,7 +556,7 @@ class JobRecord(Model):
         """Nothing further happens without operator action, apart from download retries."""
         if self.state in HALTED:
             return True
-        return self.terminal and (not downloads or self.download_state in {"complete", "disabled", "error"})
+        return self.terminal and (not downloads or self.download_state in COLLECTED | {"error"})
 
 
 class BatchRecord(Model):

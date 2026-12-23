@@ -1,7 +1,8 @@
 """Store query timings on a copy of a queue (docs/measurements.md, "Data audit").
 
 Usage: python measure3.py STATE_DIR ACCOUNT: a state directory holding a copy of the queue, and an
-account of that queue for the account filter. The run of 2026-12-22 used scratchpad/state.
+account of that queue for the account filter. The run of 2026-12-22 used scratchpad/state and
+measured HEAD a83f0a4. Opening the copy migrates it to the running version's schema.
 """
 
 import sqlite3

@@ -9,9 +9,10 @@ from typing import Annotated
 
 import typer
 
-from ..agent import ERRORS, AgentClient, error_message
+from ..agent import AgentClient, error_message
 from ..models import JobSpec
-from .options import workload_options
+from ..providers import ERRORS
+from .options import BatchOption, StatesOption, workload_options
 
 agent_app = typer.Typer(
     no_args_is_help=True,
@@ -19,8 +20,6 @@ agent_app = typer.Typer(
     "worker. Workflow and permissions: skills/compute-runner/SKILL.md.",
 )
 JobIds = Annotated[list[str] | None, typer.Argument()]
-Batch = Annotated[str | None, typer.Option("--batch")]
-States = Annotated[list[str] | None, typer.Option("--state", help="Only jobs in this state; repeatable")]
 Resource = Annotated[str | None, typer.Option(help="cpu or gpu")]
 
 
@@ -56,8 +55,8 @@ def overview(ctx: typer.Context, limit: int = 10):
 def status(
     ctx: typer.Context,
     job_ids: JobIds = None,
-    batch: Batch = None,
-    state: States = None,
+    batch: BatchOption = None,
+    state: StatesOption = None,
     account: Annotated[str | None, typer.Option(help="Only this account's jobs")] = None,
     resource: Resource = None,
     limit: int = 20,
@@ -71,7 +70,7 @@ def status(
 
 @agent_app.command("changes")
 @response
-def changes(ctx: typer.Context, after: int = 0, batch: Batch = None, limit: int = 20):
+def changes(ctx: typer.Context, after: int = 0, batch: BatchOption = None, limit: int = 20):
     """Return only changed jobs. Use the returned cursor as --after; drain has_more."""
     return agent(ctx).changes(after=after, batch_id=batch, limit=limit)
 
@@ -125,8 +124,8 @@ def inputs(ctx: typer.Context, job_id: str):
 def logs(
     ctx: typer.Context,
     job_id: Annotated[str | None, typer.Argument()] = None,
-    batch: Batch = None,
-    state: States = None,
+    batch: BatchOption = None,
+    state: StatesOption = None,
     tail: int = 50,
     max_bytes: int = 8192,
     refresh: bool = False,
@@ -155,7 +154,7 @@ def logs(
 def wait(
     ctx: typer.Context,
     job_ids: JobIds = None,
-    batch: Batch = None,
+    batch: BatchOption = None,
     timeout: float = 300,
     downloads: Annotated[bool, typer.Option("--downloads/--no-downloads")] = True,
     limit: int = 20,
@@ -246,8 +245,8 @@ def retry(
     ctx: typer.Context,
     request_key: Annotated[str, typer.Option()],
     job_ids: JobIds = None,
-    batch: Batch = None,
-    state: States = None,
+    batch: BatchOption = None,
+    state: StatesOption = None,
     account: Annotated[str | None, typer.Option(help="Account ID; default: each job's account")] = None,
 ):
     """Rerun jobs' saved code as new jobs when the user wants a rerun; --batch with --state failed reruns
@@ -274,7 +273,7 @@ def move(
     ctx: typer.Context,
     account: Annotated[str, typer.Option(help="Target account ID from agent accounts")],
     job_ids: JobIds = None,
-    batch: Batch = None,
+    batch: BatchOption = None,
     transfer: Annotated[
         bool, typer.Option("--transfer", help="Allow copying datasets the account cannot read (ask the user)")
     ] = False,
@@ -289,7 +288,7 @@ def move(
 
 @agent_app.command("cancel")
 @response
-def cancel(ctx: typer.Context, job_ids: JobIds = None, batch: Batch = None, limit: int = 20):
+def cancel(ctx: typer.Context, job_ids: JobIds = None, batch: BatchOption = None, limit: int = 20):
     """Cancel pending jobs locally, or ask providers to stop running ones. Only on the user's request.
 
     For several jobs or a batch, not_cancelled lists the ones that could not be cancelled.

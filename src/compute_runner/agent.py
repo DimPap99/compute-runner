@@ -3,21 +3,14 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
-
-import yaml
 
 from .estimates import Estimator
 from .logcache import LogCache
 from .models import ACTIVE, HALTED, PENDING, checked_states
-from .providers import short
-from .results import RUN_LOG, RUN_RECORD, listed_outputs
-from .views import CapacityView, EstimateView
-from .worker.placement import clock
-
-# Operation failures reported to callers as a message; anything else is a bug and keeps its traceback.
-ERRORS = (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, yaml.YAMLError)
+from .providers import ERRORS, short
+from .results import RUN_LOG, RUN_RECORD, listed_outputs, local_time
+from .views import NAME_CHARS, CapacityView, EstimateView
 
 
 def error_message(error) -> str:
@@ -29,10 +22,10 @@ def summary(job, estimate=None):
     """A job's compact summary; estimate is expected()'s, when the response has one."""
     value = dict(
         id=job.id,
-        name=short(job.spec.name, 100),
+        name=short(job.spec.name, NAME_CHARS),
         state=job.state,
         account=job.account,
-        resource=short(job.spec.accelerator, 100) or job.pool,
+        resource=short(job.spec.accelerator, NAME_CHARS) or job.pool,
         internet=job.spec.internet,
         # complete when its outputs are saved (D-12 dropped outputs_ready, which said the same).
         downloads=job.download_state,
@@ -98,26 +91,41 @@ def expected(job, estimator, now) -> dict | None:
         return None
     value = dict(run=round(found.seconds), runs=found.runs)
     if launched and (left := estimator.remaining(job, now)) is not None:
-        value["finish"] = clock(now + left)
+        value["finish"] = local_time(now + left, minutes=True)
     return value
 
 
+def _bounded(name: str, value, low: int = 0, high: int | None = None) -> None:
+    """Refuse value unless it is an integer of at least low and, with high, at most high."""
+    if type(value) is not int or value < low or (high is not None and value > high):
+        limits = f"between {low} and {high}" if high is not None else f"of at least {low}"
+        raise ValueError(f"{name} must be an integer {limits}")
+
+
 def _page_bounds(limit, offset=0):
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be an integer between 1 and 100")
-    if type(offset) is not int or offset < 0:
-        raise ValueError("offset must be a nonnegative integer")
+    _bounded("limit", limit, 1, 100)
+    _bounded("offset", offset)
+
+
+def _next_offset(offset: int, count: int, total: int) -> int | None:
+    """Where the next page of total starts after count items from offset; None after the last."""
+    return offset + count if offset + count < total else None
+
+
+def _require_key(request_key, action: str) -> None:
+    if request_key is None:
+        raise ValueError(f"request_key is required for agent {action}")
 
 
 class AgentClient:
-    """Use Client.agent() or AgentClient(); results contain JSON primitives only."""
+    """Client.agent() makes one; results contain JSON primitives only."""
 
-    def __init__(self, client=None):
-        if client is None:
-            from .client import Client
-
-            client = Client()
+    def __init__(self, client):
         self.client = client
+
+    def _job(self, job_id):
+        """The job a complete ID or an unambiguous prefix names."""
+        return self.client.get(self.client.store.resolve_id(job_id))
 
     def _jobs(self, jobs, *, batch_id=None) -> dict:
         """The jobs' summaries and the parameters their experiments share (see shared_params):
@@ -217,7 +225,7 @@ class AgentClient:
             total=total,
             counts=counts,
             **self._jobs(jobs, batch_id=batch_id),
-            next_offset=offset + len(jobs) if offset + len(jobs) < total else None,
+            next_offset=_next_offset(offset, len(jobs), total),
             worker=self.health(),
         )
 
@@ -322,7 +330,7 @@ class AgentClient:
         workload and of the setup before it, CPU seconds, peak memory and GPU memory in bytes,
         the measurement method, the limits that applied, and the machine.
         """
-        job = self.client.get(self.client.store.resolve_id(job_id))
+        job = self._job(job_id)
         limits = dict(memory_limit=job.spec.memory_limit, core_limit=job.spec.core_limit)
         value = dict(
             schema_version=1,
@@ -347,15 +355,14 @@ class AgentClient:
 
     def inputs(self, job_id):
         """What the provider reports for each input a job attaches; never uploads."""
-        job = self.client.get(self.client.store.resolve_id(job_id))
+        job = self._job(job_id)
         return dict(
             schema_version=1, job_id=job.id, inputs=self.client.provider(job.account).input_status(job)
         )
 
     def submit(self, specs, *, request_key, account=None):
         """One key per logical request. Reuse it only to replay that exact submission."""
-        if request_key is None:
-            raise ValueError("request_key is required for agent submissions")
+        _require_key(request_key, "submissions")
         return self._batch_status(self.client.submit_batch(specs, request_key=request_key, account=account))
 
     def preview(self, specs, *, account=None):
@@ -389,7 +396,7 @@ class AgentClient:
             raise ValueError("Give either a workload or a job ID")
         view = EstimateView(self.client)
         if job_id is not None:
-            job = self.client.get(self.client.store.resolve_id(job_id))
+            job = self._job(job_id)
             return dict(schema_version=1, job_id=job.id, total=1, jobs=[view.job(job)])
         self.client.check_batch_size(specs)
         plans = plans or [None] * len(specs)
@@ -402,8 +409,7 @@ class AgentClient:
         Select one job, several, or a batch's jobs in some states (such as failed); they are
         queued together as one new batch, or not at all.
         """
-        if request_key is None:
-            raise ValueError("request_key is required for agent retries")
+        _require_key(request_key, "retries")
         job_ids = self._selected(job_ids, batch_id, states=checked_states(states))
         if not job_ids:
             raise ValueError("No job in the selection to rerun")
@@ -412,10 +418,9 @@ class AgentClient:
 
     def continue_run(self, job_id, *, request_key, account=None):
         """Resume a stopped resumable job from its downloaded checkpoint as the next run of its experiment."""
-        if request_key is None:
-            raise ValueError("request_key is required for agent continuations")
+        _require_key(request_key, "continuations")
         job_id = self.client.store.resolve_id(job_id)
-        batch = self.client.continue_batch(job_id, request_key=request_key, account=account)
+        batch = self.client.reruns.continue_job(job_id, request_key=request_key, account=account)
         return self._batch_status(batch)
 
     def move(self, job_ids=None, *, batch_id=None, account, transfer=False, limit=20):
@@ -466,8 +471,7 @@ class AgentClient:
         legacy jobs. Heartbeats and unchanged remote polls produce no events.
         """
         _page_bounds(limit)
-        if type(after) is not int or after < 0:
-            raise ValueError("after must be a nonnegative event cursor")
+        _bounded("after", after)
         cursor, more, jobs = self.client.store.changes(after=after, batch_id=batch_id, limit=limit)
         return dict(
             schema_version=2,
@@ -501,10 +505,8 @@ class AgentClient:
         running jobs could take minutes. A running job shows the copy an earlier read saved, with
         cached_at, or log null until logs JOB_ID or refresh reads it; finished jobs read as for one job.
         """
-        if type(tail) is not int or not 1 <= tail <= 500:
-            raise ValueError("tail must be an integer between 1 and 500")
-        if type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
-            raise ValueError("max_bytes must be an integer between 1 and 65536")
+        _bounded("tail", tail, 1, 500)
+        _bounded("max_bytes", max_bytes, 1, 65536)
         self._one_selection(job_id, batch_id)
         cache = LogCache(self.client)
         if batch_id is None:
@@ -522,15 +524,15 @@ class AgentClient:
             batch_id=batch_id,
             jobs=[self._short_log(cache, job, lines=tail, max_bytes=share, refresh=refresh) for job in jobs],
         )
-        if offset + len(jobs) < sum(counts.values()):
-            value["next_offset"] = offset + len(jobs)
+        if (next_page := _next_offset(offset, len(jobs), sum(counts.values()))) is not None:
+            value["next_offset"] = next_page
         return value
 
     @staticmethod
     def _short_log(cache, job, *, refresh, **bounds) -> dict:
         """A job's identity and the end of its log: None before it was ever launched or while no copy
         exists (see logs), and an error instead when its log cannot be read now."""
-        value = dict(id=job.id, name=short(job.spec.name, 100), state=job.state, log=None)
+        value = dict(id=job.id, name=short(job.spec.name, NAME_CHARS), state=job.state, log=None)
         if job.attempts:
             try:
                 found = cache.tail(job.id, refresh=refresh, snapshot=refresh, **bounds)
@@ -567,7 +569,7 @@ class AgentClient:
         directory as working/NAME. root is the run folder (older jobs: its outputs folder).
         """
         _page_bounds(limit, offset)
-        job = self.client.get(self.client.store.resolve_id(job_id))
+        job = self._job(job_id)
         root, files = listed_outputs(job)
         page = files[offset : offset + limit]
         log = job.result_dir / RUN_LOG
@@ -579,7 +581,7 @@ class AgentClient:
             root=str(root),
             total=len(files),
             files=[{"path": name, "bytes": size} for name, size in page],
-            next_offset=offset + len(page) if offset + len(page) < len(files) else None,
+            next_offset=_next_offset(offset, len(page), len(files)),
         )
         if job.download_error:
             value["download_error"] = short(job.download_error)

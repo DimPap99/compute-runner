@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ...files import atomic_json
 from ...models import JobRecord
-from ...store import atomic_json
 from ..base import Provider
 from ..launch import launch_config, write_launcher
 
@@ -26,9 +26,7 @@ def _inputs(job: JobRecord) -> dict:
         alias: dict(ref=job.upload_refs["input:" + alias], digest=bundle["digest"])
         for alias, bundle in Provider.bundled_inputs(job)
     }
-    for alias in job.spec.dataset_inputs():
-        inputs.setdefault(alias, dict(dataset=job.upload_refs["input:" + alias]))
-    return inputs
+    return inputs | {alias: dict(dataset=ref) for alias, ref in Provider.attached_inputs(job).items()}
 
 
 def _metadata(job: JobRecord, ref: str, code_file: str) -> dict:

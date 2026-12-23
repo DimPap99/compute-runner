@@ -6,7 +6,10 @@ See base.Provider for the contract every adapter fulfils.
 from __future__ import annotations
 
 import importlib
+import sqlite3
 from typing import TYPE_CHECKING
+
+import yaml
 
 from ..security import redact_secrets
 from .base import Artifact, Inventory, Provider
@@ -15,28 +18,37 @@ if TYPE_CHECKING:
     from ..models import Account, Config
 
 __all__ = [
+    "ERRORS",
     "Artifact",
     "Inventory",
     "Provider",
     "RemoteError",
+    "adapter",
     "connect",
     "remote_error",
     "safe_message",
     "short",
 ]
 
-# Adapters by account provider, imported on first use: they load their SDKs lazily and must not
-# burden model imports. A new provider is one entry here and one Provider subclass.
+# Adapters by account provider (models.PROVIDERS), imported on first use: models import none, and
+# reading an adapter's class attributes loads no SDK (paramiko, Kaggle's client), which they import
+# when they connect. A new provider is one entry here and one Provider subclass, whose class
+# attributes say what the front ends show for it; its own settings and command-line options are
+# declared in models and cli.
 ADAPTERS = {
     "kaggle": (".kaggle", "KaggleProvider"),
     "ssh": (".ssh", "SshProvider"),
 }
 
 
+def adapter(provider: str) -> type[Provider]:
+    """The adapter class of a provider, imported on first use."""
+    module, name = ADAPTERS[provider]
+    return getattr(importlib.import_module(module, __name__), name)
+
+
 def connect(account: Account, config: Config) -> Provider:
-    module, name = ADAPTERS[account.provider]
-    adapter = getattr(importlib.import_module(module, __name__), name)
-    return adapter(account, config.state_dir, strict=config.strict)
+    return adapter(account.provider)(account, config.state_dir, strict=config.strict)
 
 
 class RemoteError(RuntimeError):
@@ -69,6 +81,11 @@ def http_code(error):
     except (ValueError, AttributeError):
         pass
     return code
+
+
+# Operation failures reported to callers as a message (safe_message); anything else is a bug and
+# keeps its traceback.
+ERRORS = (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error, yaml.YAMLError)
 
 
 def safe_message(error):

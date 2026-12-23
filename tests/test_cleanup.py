@@ -1,7 +1,6 @@
 """Cleanup removes only what this runner made for jobs that are finished, downloaded and old."""
 
 import os
-import time
 
 import pytest
 
@@ -9,10 +8,7 @@ from compute_runner.bundle import bundle_payload
 from compute_runner.cleanup import Cleanup
 from compute_runner.providers import Artifact
 
-
-def finished_long_ago(client, job_id, days=30, downloads="complete"):
-    old = time.time() - days * 86400
-    client.store.update(job_id, state="succeeded", finished_at=old, download_state=downloads)
+from conftest import finished_long_ago
 
 
 def record(items, job_id):

@@ -1,4 +1,8 @@
-"""Credential screening and redaction shared by local and remote artifacts."""
+"""Credential screening and redaction shared by local and remote artifacts.
+
+A copy of src/compute_runner/security.py at HEAD a83f0a4, the old side of bench_screen.py and
+equivalence.py.
+"""
 
 from __future__ import annotations
 

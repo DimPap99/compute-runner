@@ -25,9 +25,18 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..security import redact_secrets
+
 if TYPE_CHECKING:
     from ..models import Account, JobRecord, JobSpec
     from ..results import OutputSink
+
+
+def from_known_keys(cls, value: dict):
+    """An instance of the dataclass cls from the keys of value that name its fields: others are
+    left out, and fields value lacks take their defaults."""
+    names = {item.name for item in fields(cls)}
+    return cls(**{name: item for name, item in value.items() if name in names})
 
 
 @dataclass(frozen=True)
@@ -46,8 +55,7 @@ class GpuUse:
     @classmethod
     def from_json(cls, value: dict) -> GpuUse:
         """A GPU as the helper's JSON or a saved discovery lists it; keys it lacks are unknown."""
-        names = {item.name for item in fields(cls)}
-        return cls(**{name: item for name, item in value.items() if name in names})
+        return from_known_keys(cls, value)
 
     @property
     def busy(self) -> bool:
@@ -114,12 +122,27 @@ class Artifact:
 
 
 class Provider(ABC):
+    # What the front ends show for this kind of account, read from the class (providers.adapter):
+    title: str  # Its name in messages, such as "Kaggle".
+    secret_fields: frozenset[str]  # The fields its entry in the credentials file takes.
+    reference_form: str  # How its dataset references look, for errors that ask to check one.
+    gpu_time_limited: bool  # Whether it limits GPU time (quota), not only GPU slots.
+    default_login: str  # Where its login comes from when no secret is saved.
+
     def __init__(self, account: Account, state_dir: Path, *, strict=False):
         self.account = account
         self.state_dir = state_dir
         self.strict = strict
 
     # Shared by every adapter ------------------------------------------------------------------
+
+    def accepts(self, spec: JobSpec) -> bool:
+        """Whether this provider can run the spec, by check(), which makes no remote call."""
+        try:
+            self.check(spec)
+        except ValueError:
+            return False
+        return True
 
     def attempt_folder(self, job: JobRecord, number: int) -> Path:
         """Where an attempt's launch package is built, locally."""
@@ -136,6 +159,16 @@ class Provider(ABC):
         """(alias, bundle) for inputs that travel as bundles: local inputs, then dataset copies."""
         bundles = job.bundles().items()
         return [(key.removeprefix("input:"), bundle) for key, bundle in bundles if key != "source"]
+
+    @staticmethod
+    def attached_inputs(job: JobRecord) -> dict[str, str]:
+        """{alias: dataset reference pinned in upload_refs} for inputs attached directly: provider
+        datasets that were not copied. A launch package lists them after bundled_inputs."""
+        return {
+            alias: job.upload_refs["input:" + alias]
+            for alias in job.spec.dataset_inputs()
+            if alias not in job.transfers
+        }
 
     def bundles_for(self, job: JobRecord) -> dict[str, dict]:
         """Local bundles to make available before launch, by upload key: inputs, and a project's
@@ -163,6 +196,15 @@ class Provider(ABC):
     def diagnose(self) -> dict:
         """What doctor reports for the account: quota, active runs, and any warning."""
         return dict(quota=self.quota(), active_runs=self.active_runs())
+
+    def logs(self, ref: str, *, follow: bool = False) -> Iterator[str]:
+        """The stored log of a finished run, or a stream with follow=True, redacted."""
+        for text in self._logs(ref, follow=follow):
+            yield redact_secrets(text, strict=self.strict)
+
+    def live_log(self, ref: str) -> str:
+        """A bounded snapshot of an unfinished run's log, redacted."""
+        return redact_secrets(self._live_log(ref), strict=self.strict)
 
     def runtime(self, ref: str) -> dict:
         """The resources the provider saved for a run, beside its session status."""
@@ -248,12 +290,12 @@ class Provider(ABC):
         """
 
     @abstractmethod
-    def logs(self, ref: str, *, follow: bool = False) -> Iterator[str]:
-        """The stored log of a finished run, or a stream with follow=True."""
+    def _logs(self, ref: str, *, follow: bool = False) -> Iterator[str]:
+        """The stored log of a finished run, or a stream with follow=True; logs() redacts it."""
 
     @abstractmethod
-    def live_log(self, ref: str) -> str:
-        """A bounded snapshot of an unfinished run's log."""
+    def _live_log(self, ref: str) -> str:
+        """A bounded snapshot of an unfinished run's log; live_log() redacts it."""
 
     @abstractmethod
     def download(self, ref: str, sink: OutputSink) -> None:

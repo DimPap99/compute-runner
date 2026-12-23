@@ -3,8 +3,7 @@
 import subprocess
 import sys
 
-from .paths import LEGACY_APP_NAME, xdg_dir
-from .store import config_path
+from .paths import LEGACY_APP_NAME, config_path, xdg_dir
 
 UNIT_NAME = "compute-runner.service"
 LEGACY_UNIT_NAME = f"{LEGACY_APP_NAME}.service"

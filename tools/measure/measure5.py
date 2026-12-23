@@ -1,6 +1,8 @@
 """Worker selection cost (docs/measurements.md, "Data audit").
 
 Usage: python measure5.py QUEUE_COPY, a copy of queue.sqlite3. The run of 2026-12-22 used db/q.sqlite3.
+It imports nothing from the package, so its figures depend on the queue copy only: records written
+since e917596 hold no source file lists, so on such a copy the full and slim records are the same.
 """
 
 import json

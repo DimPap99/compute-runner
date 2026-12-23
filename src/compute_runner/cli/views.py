@@ -12,6 +12,8 @@ from rich.live import Live
 from rich.text import Text
 
 from ..models import TERMINAL, JobState, checked_states
+from ..results import run_dir
+from ..worker.capacity import POOLS
 from . import options
 from .common import client, output
 from .options import AccountOption, LiveOption, ResourceArgument, StatesOption
@@ -54,7 +56,7 @@ def _job_cells(job) -> list[str]:
     return [
         job.id[:12],
         job.spec.name,
-        job.result_dir.name if job.run is not None else "",
+        folder.name if (folder := run_dir(job)) else "",
         job.state,
         job.account,
         job.spec.accelerator or job.pool.upper(),
@@ -217,7 +219,7 @@ def _account_notes(ctx, result: dict, live: bool) -> None:
 
 
 def _pool_cells(counts: dict, bound: str = "") -> list[str]:
-    return [cell for pool in ("cpu", "gpu") for cell in (_slots(counts[pool]), _free(counts[pool], bound))]
+    return [cell for pool in POOLS for cell in (_slots(counts[pool]), _free(counts[pool], bound))]
 
 
 def _slots(slots: dict) -> str:

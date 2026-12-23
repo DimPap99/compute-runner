@@ -6,12 +6,11 @@ import logging
 import time
 
 from ..bundle import bundle_manifest, bundle_payload, release_bundle
-from ..cleanup import Cleanup, JobIndex
+from ..cleanup import DAY, Cleanup, JobIndex
 from ..results import derived_root, derived_source
 from .context import Component
 
 logger = logging.getLogger(__name__)
-DAY = 86400
 
 
 class Retention(Component):
@@ -62,7 +61,7 @@ class Retention(Component):
 
     def _remakeable(self, index: JobIndex, digest: str) -> bool:
         """Whether every job output a bundle was made from is downloaded and still holds its files
-        unchanged, so that a retry or continuation could make it again: Client._rebuild's check."""
+        unchanged, so that a retry or continuation could make it again: Reruns._rebuild's check."""
         records = bundle_manifest(self.config.state_dir, digest)
         for reference in {job.derived_inputs[digest] for job in index.users(digest)}:
             try:

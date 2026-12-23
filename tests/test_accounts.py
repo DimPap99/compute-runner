@@ -7,16 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-from typer.testing import CliRunner
 
 from compute_runner import Account, Client, Config, credentials
-from compute_runner.cli import app
 from compute_runner.cli.accounts import _placed
 from compute_runner.cli.common import save_settings
 from compute_runner.credentials import account_secrets, credentials_path, kaggle_secrets, login_secrets
 from compute_runner.providers import RemoteError
 from compute_runner.providers.kaggle import KaggleProvider, api_class
-from compute_runner.store import load_config
 
 from conftest import due
 
@@ -205,36 +202,28 @@ def test_agent_accounts_report_policy_slots_and_last_quota(two_accounts):
     assert second["gpu"]["used"] == 0 and second["checked_age_seconds"] is None
 
 
-def test_account_commands_keep_order_and_protect_unfinished_jobs(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_account_commands_keep_order_and_protect_unfinished_jobs(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-
-    def run(*args):
-        result = runner.invoke(app, ["--json", *args])
-        if result.exception and not isinstance(result.exception, SystemExit):
-            raise result.exception
-        return json.loads(result.output)
-
     missing = tmp_path / "missing.json"
     with pytest.raises(ValueError, match="Credentials file not found"):
-        run("account", "add", "kaggle", "other", "--credentials", str(missing))
-    run("account", "add", "kaggle", "tester")
-    assert run("account", "add", "kaggle", "other", "--default")["accounts"] == [
+        cli("--json", "account", "add", "kaggle", "other", "--credentials", missing)
+    cli("--json", "account", "add", "kaggle", "tester")
+    assert cli("--json", "account", "add", "kaggle", "other", "--default")["accounts"] == [
         "kaggle:other",
         "kaggle:tester",
     ]
     # Updating an account typed in other casing keeps the ID its jobs refer to.
-    assert run("account", "add", "kaggle", "TESTER", "--cpu-limit", "3")["account"] == "kaggle:tester"
+    assert (
+        cli("--json", "account", "add", "kaggle", "TESTER", "--cpu-limit", "3")["account"] == "kaggle:tester"
+    )
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
-    job_id = run("submit", str(script))[0]["id"]
+    job_id = cli("--json", "submit", script)[0]["id"]
     with pytest.raises(ValueError, match="1 unfinished jobs use kaggle:other"):
-        run("account", "remove", "kaggle:other")
-    assert run("move", job_id, "--account", "kaggle:tester")["account"] == "kaggle:tester"
-    assert run("account", "remove", "kaggle:other")["accounts"] == ["kaggle:tester"]
-    listed = runner.invoke(app, ["agent", "accounts"])
-    assert json.loads(listed.output)["default"] == "kaggle:tester"
+        cli("--json", "account", "remove", "kaggle:other")
+    assert cli("--json", "move", job_id, "--account", "kaggle:tester")["account"] == "kaggle:tester"
+    assert cli("--json", "account", "remove", "kaggle:other")["accounts"] == ["kaggle:tester"]
+    assert cli("agent", "accounts")["default"] == "kaggle:tester"
 
 
 def credentials_api(path, monkeypatch, **env):
@@ -265,50 +254,41 @@ def test_account_credentials_file_ignores_ambient_kaggle_settings(tmp_path, monk
     assert error.value.kind == "auth"
 
 
-def test_account_add_keeps_every_secret_in_the_credentials_file(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_account_add_keeps_every_secret_in_the_credentials_file(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-
-    def add(*args, input=None):
-        result = runner.invoke(app, ["--json", "account", "add", *args], input=input)
-        if result.exception and not isinstance(result.exception, SystemExit):
-            raise result.exception
-        return json.loads(result.output.splitlines()[-1])
-
+    add = ["--json", "account", "add"]
     kaggle_json = tmp_path / "kaggle.json"
     kaggle_json.write_text(json.dumps({"username": "alice", "key": "a" * 32}))
     kaggle_json.chmod(0o644)  # Read as it is; no permission requirement.
-    assert add("kaggle", "alice", "--credentials", str(kaggle_json))["credentials_file"] == str(
+    assert cli(*add, "kaggle", "alice", "--credentials", str(kaggle_json))["credentials_file"] == str(
         credentials_path()
     )
     with pytest.raises(ValueError, match="holds the key of alice, not bob"):
-        add("kaggle", "bob", "--credentials", str(kaggle_json))
+        cli(*add, "kaggle", "bob", "--credentials", str(kaggle_json))
     # Typed secrets are not echoed, so the JSON output stays clean.
-    add("kaggle", "bob", "--enter-key", input="KGAT_typed_token\n")
-    add("ssh", "lab", "--host", "h", "--login", "me", "--enter-password", input="hunter2\n")
+    cli(*add, "kaggle", "bob", "--enter-key", input="KGAT_typed_token\n")
+    cli(*add, "ssh", "lab", "--host", "h", "--login", "me", "--enter-password", input="hunter2\n")
     assert account_secrets("kaggle:alice") == {"username": "alice", "key": "a" * 32}
     assert account_secrets("KAGGLE:BOB") == {"token": "KGAT_typed_token"}
     assert account_secrets("ssh:lab") == {"password": "hunter2"}
     # A key replaces the password; only its path is kept.
     key = tmp_path / "id_ed25519"
     key.write_text("key")
-    add("ssh", "lab", "--key", str(key))
+    cli(*add, "ssh", "lab", "--key", str(key))
     assert account_secrets("ssh:lab") == {"key": str(key)}
     # Secrets never reach the configuration, and the credentials file is private to this user.
     config = (tmp_path / "config/config.json").read_text()
     assert "a" * 32 not in config and "KGAT" not in config and "hunter2" not in config
     assert oct(credentials_path().stat().st_mode & 0o777) == "0o600"
     with pytest.raises(ValueError, match="applies to SSH accounts only"):
-        add("kaggle", "alice", "--enter-password")
+        cli(*add, "kaggle", "alice", "--enter-password")
     with pytest.raises(ValueError, match="Choose one of"):
-        add("ssh", "lab", "--key", str(key), "--enter-password")
-    runner.invoke(app, ["--json", "account", "remove", "kaggle:bob"])
+        cli(*add, "ssh", "lab", "--key", str(key), "--enter-password")
+    cli("--json", "account", "remove", "kaggle:bob")
     assert account_secrets("kaggle:bob") == {} and account_secrets("kaggle:alice")
 
 
-def test_providers_read_the_credentials_file_before_older_settings(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_providers_read_the_credentials_file_before_older_settings(tmp_path):
     older = tmp_path / "old.json"
     older.write_text(json.dumps({"username": "alice", "key": "o" * 32}))
     provider = KaggleProvider(Account(user="alice", credentials=older), tmp_path)
@@ -458,25 +438,37 @@ def test_cancel_never_touches_a_notebook_the_runner_did_not_launch(tmp_path):
             provider.cancel(ref, "job")
 
 
-def test_doctor_says_where_each_login_comes_from_without_the_secrets(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_doctor_says_where_each_login_comes_from_without_the_secrets(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    runner.invoke(
-        app, ["--json", "account", "add", "kaggle", "alice", "--enter-key"], input="KGAT_secret_value\n"
-    )
-    runner.invoke(app, ["--json", "account", "add", "kaggle", "bob"])
-    result = runner.invoke(app, ["--json", "doctor", "--offline"])
-    assert "KGAT_secret_value" not in result.output
-    found = json.loads(result.output)["credentials"]
+    cli("--json", "account", "add", "kaggle", "alice", "--enter-key", input="KGAT_secret_value\n")
+    cli("--json", "account", "add", "kaggle", "bob")
+    output = cli("--json", "doctor", "--offline", text=True)
+    assert "KGAT_secret_value" not in output
+    found = json.loads(output)["credentials"]
     assert found == {
         "kaggle:alice": "credentials file: token",
         "kaggle:bob": "Kaggle's default (~/.kaggle, KAGGLE_*)",
     }
 
 
+def test_doctor_names_the_file_an_older_config_logs_in_with_when_it_names_a_key_and_a_password(
+    tmp_path, monkeypatch, cli
+):
+    monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
+    password = tmp_path / "password"
+    password.write_text("older\n")
+    ssh = dict(host="lab.invalid", username="me", key=str(tmp_path / "id_lab"), password_file=str(password))
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "config.json").write_text(
+        json.dumps({"accounts": [{"provider": "ssh", "user": "lab", "ssh": ssh}]})
+    )
+    # The login, and so an export (account_export.exported), uses the password file before the key.
+    assert login_secrets(Config.read().accounts[0]) == {"password": "older"}
+    found = cli("--json", "doctor", "--offline")["credentials"]
+    assert found == {"ssh:lab": f"file named in config.json: {password}"}
+
+
 def test_d13_concurrent_account_adds_keep_both_accounts(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
     ctx = SimpleNamespace(obj={"client": Client()})
     # Each read takes long enough that both adds would read before either writes, but for the locks.
@@ -505,6 +497,6 @@ def test_d13_concurrent_account_adds_keep_both_accounts(tmp_path, monkeypatch):
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(step, ["alice", "bob"]))
     monkeypatch.setattr(credentials, "_load", load)
-    assert sorted(account.id for account in load_config().accounts) == ["kaggle:alice", "kaggle:bob"]
+    assert sorted(account.id for account in Config.read().accounts) == ["kaggle:alice", "kaggle:bob"]
     assert account_secrets("kaggle:alice") == {"token": "KGAT_alice"}
     assert account_secrets("kaggle:bob") == {"token": "KGAT_bob"}

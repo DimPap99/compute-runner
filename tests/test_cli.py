@@ -5,58 +5,43 @@ from typer.testing import CliRunner
 from compute_runner import Client
 from compute_runner.cli import app
 from compute_runner.service import unit_text
+from compute_runner.worker import WorkerFiles
 from compute_runner.workloads import load_specs
 
 
-def test_cli_init_dry_run_and_submit(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_cli_init_dry_run_and_submit(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    result = runner.invoke(app, ["--json", "account", "add", "kaggle", "tester"])
-    assert result.exit_code == 0, result.output
+    cli("--json", "account", "add", "kaggle", "tester")
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
-    result = runner.invoke(app, ["--json", "submit", str(script), "--dry-run"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)[0]["private"] is True
+    assert cli("--json", "submit", script, "--dry-run")[0]["private"] is True
     assert not (tmp_path / "state/bundles").exists()
-    result = runner.invoke(app, ["--json", "submit", str(script)])
-    assert result.exit_code == 0, result.output
-    job_id = json.loads(result.output)[0]["id"]
-    result = runner.invoke(app, ["--json", "status", job_id[:12]])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["state"] == "queued"
+    job_id = cli("--json", "submit", script)[0]["id"]
+    assert cli("--json", "status", job_id[:12])["state"] == "queued"
 
 
-def test_cli_status_redacts_nonsecret_environment_values(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_cli_status_redacts_nonsecret_environment_values(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    assert runner.invoke(app, ["--json", "account", "add", "kaggle", "tester"]).exit_code == 0
+    cli("--json", "account", "add", "kaggle", "tester")
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
     yaml = tmp_path / "job.yaml"
     yaml.write_text(f"source: {script}\nenv:\n  EXPERIMENT_SEED: private-display-value\n")
-    submitted = runner.invoke(app, ["--json", "submit", str(yaml)])
-    assert submitted.exit_code == 0, submitted.output
-    job_id = json.loads(submitted.output)[0]["id"]
-    assert "private-display-value" not in submitted.output
-    status = runner.invoke(app, ["--json", "status", job_id])
-    assert status.exit_code == 0, status.output
-    assert json.loads(status.output)["spec"]["env"] == {"EXPERIMENT_SEED": "[redacted]"}
+    submitted = cli("--json", "submit", yaml, text=True)
+    job_id = json.loads(submitted)[0]["id"]
+    assert "private-display-value" not in submitted
+    assert cli("--json", "status", job_id)["spec"]["env"] == {"EXPERIMENT_SEED": "[redacted]"}
 
 
-def test_cli_rejected_secret_env_does_not_echo_value(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_cli_rejected_secret_env_does_not_echo_value(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    assert runner.invoke(app, ["--json", "account", "add", "kaggle", "tester"]).exit_code == 0
+    cli("--json", "account", "add", "kaggle", "tester")
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
     yaml = tmp_path / "job.yaml"
     rejected_value = "should-never-appear-in-errors"
     yaml.write_text(f"source: {script}\nenv:\n  API_TOKEN: {rejected_value}\n")
-    result = runner.invoke(app, ["--json", "submit", str(yaml)])
+    result = CliRunner().invoke(app, ["--json", "submit", str(yaml)])
     assert result.exit_code == 1
     assert rejected_value not in result.output
 
@@ -76,52 +61,43 @@ def test_yaml_expands_home_directory(tmp_path, monkeypatch):
     assert load_specs(config)[0].source == tmp_path / "home/project"
 
 
-def test_settings_and_account_limits_persist(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_settings_and_account_limits_persist(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    assert runner.invoke(app, ["account", "add", "kaggle", "tester"]).exit_code == 0
+    cli("account", "add", "kaggle", "tester", text=True)
     assert Client().provider().strict is False  # Permissive unless requested.
-    assert runner.invoke(app, ["account", "add", "kaggle", "tester", "--cpu-limit", "2"]).exit_code == 0
-    assert runner.invoke(app, ["init", "--strict", "--failover", "auto"]).exit_code == 0
-    assert runner.invoke(app, ["account", "add", "kaggle", "tester"]).exit_code == 0
-    assert runner.invoke(app, ["init"]).exit_code == 0
+    cli("account", "add", "kaggle", "tester", "--cpu-limit", "2", text=True)
+    cli("init", "--strict", "--failover", "auto", text=True)
+    cli("account", "add", "kaggle", "tester", text=True)
+    cli("init", text=True)
     saved = json.loads((tmp_path / "config/config.json").read_text())
     assert [(a["user"], a["cpu_limit"]) for a in saved["accounts"]] == [("tester", 2)]
     assert saved["strict"] is True and saved["failover"] == "auto"
     assert Client().provider().strict is True
-    assert runner.invoke(app, ["init", "--retention-days", "30"]).exit_code == 0
-    assert runner.invoke(app, ["init"]).exit_code == 0
+    cli("init", "--retention-days", "30", text=True)
+    cli("init", text=True)
     assert Client().config.retention_days == 30
-    assert runner.invoke(app, ["init", "--retention-days", "0"]).exit_code == 0
+    cli("init", "--retention-days", "0", text=True)
     assert Client().config.retention_days is None
-    result = runner.invoke(app, ["init", "--failover", "sometimes"])
+    result = CliRunner().invoke(app, ["init", "--failover", "sometimes"])
     assert isinstance(result.exception, ValueError) and "failover" in str(result.exception)
 
 
 def test_limits_and_auto_continue_reach_jobs_accounts_and_settings_from_the_command_line(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, cli
 ):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    assert runner.invoke(app, ["account", "add", "kaggle", "tester"]).exit_code == 0
+    cli("account", "add", "kaggle", "tester", text=True)
     ssh = ["account", "add", "ssh", "lab", "--host", "h", "--login", "me"]
-    added = runner.invoke(app, [*ssh, "--memory-limit", "4GiB", "--core-limit", "2", "--no-scope"])
-    assert added.exit_code == 0, added.output
+    cli(*ssh, "--memory-limit", "4GiB", "--core-limit", "2", "--no-scope", text=True)
     saved = Client().config.account("ssh:lab").ssh
     assert (saved.memory_limit, saved.core_limit, saved.scope) == (4 * 2**30, 2.0, False)
-    refused = runner.invoke(app, ["account", "add", "kaggle", "tester", "--memory-limit", "1GiB"])
+    refused = CliRunner().invoke(app, ["account", "add", "kaggle", "tester", "--memory-limit", "1GiB"])
     assert "--memory-limit applies to SSH accounts only" in str(refused.exception)
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
-    result = runner.invoke(
-        app, ["--json", "submit", str(script), "--memory-limit", "8GiB", "--core-limit", "1.5"]
-    )
-    assert result.exit_code == 0, result.output
-    spec = json.loads(result.output)[0]["spec"]
+    spec = cli("--json", "submit", script, "--memory-limit", "8GiB", "--core-limit", "1.5")[0]["spec"]
     assert (spec["memory_limit"], spec["core_limit"]) == (8 * 2**30, 1.5)
-    assert runner.invoke(app, ["init", "--auto-continue"]).exit_code == 0
+    cli("init", "--auto-continue", text=True)
     assert Client().config.auto_continue is True
 
 
@@ -139,40 +115,33 @@ def test_service_working_directory_is_not_quoted(setup):
 
 
 def test_configuration_changes_remind_a_running_worker_to_restart(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
     runner = CliRunner()
     assert "restart" not in runner.invoke(app, ["--json", "account", "add", "kaggle", "tester"]).stderr
-    with Client().store.worker_lock():
+    with WorkerFiles(Client().config.state_dir).worker_lock():
         result = runner.invoke(app, ["--json", "account", "add", "kaggle", "other"])
     assert result.exit_code == 0 and "compute-runner service restart" in result.stderr
     assert json.loads(result.stdout)["accounts"] == ["kaggle:tester", "kaggle:other"]
 
 
-def test_one_off_state_dir_is_not_saved_and_dry_run_checks_the_account(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_one_off_state_dir_is_not_saved_and_dry_run_checks_the_account(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    scratch = tmp_path / "scratch"
-    result = runner.invoke(app, ["--state-dir", str(scratch), "account", "add", "kaggle", "tester"])
-    assert result.exit_code == 0, result.output
+    cli("--state-dir", tmp_path / "scratch", "account", "add", "kaggle", "tester", text=True)
     saved = json.loads((tmp_path / "config/config.json").read_text())
     assert "state_dir" not in saved
     script = tmp_path / "hello.py"
     script.write_text("print(42)")
-    result = runner.invoke(app, ["--json", "submit", str(script), "--dry-run", "--timeout", "90000"])
+    result = CliRunner().invoke(app, ["--json", "submit", str(script), "--dry-run", "--timeout", "90000"])
     assert result.exit_code != 0 and "43200" in str(result.exception)
 
 
-def test_d4_config_saves_only_settings_the_user_set(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_d4_config_saves_only_settings_the_user_set(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
     path = tmp_path / "config/config.json"
 
     def run(*args):
-        result = runner.invoke(app, ["--json", *args])
-        assert result.exit_code == 0, (result.output, result.exception)
+        """Run a command; the configuration file it left."""
+        cli("--json", *args)
         return json.loads(path.read_text())
 
     assert list(run("account", "add", "kaggle", "tester")) == ["accounts"]

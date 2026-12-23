@@ -1,7 +1,9 @@
 """Throughput of detected_secret on 20 MiB: 10 MiB synthetic text, 10 MiB random bytes.
 
 Screens in 1 MiB chunks with the previous chunk's 512-byte tail, as bundle._stream does.
-Usage: python bench_screen.py MODULE_PATH [MODULE_PATH ...]; best of 3 per module.
+Usage: python bench_screen.py MODULE_PATH [MODULE_PATH ...]; best of 3 per module. The run of
+2026-12-22 measured security_before.py (HEAD a83f0a4) and the phase 1 security.py (first committed
+in e917596).
 """
 
 import importlib.util

@@ -10,12 +10,12 @@ from typing import Annotated
 import typer
 
 from ..account_export import AccountExport, envelope, exported, install_secrets, seal, unseal
-from ..agent import ERRORS
-from ..credentials import account_secrets, credentials_path, kaggle_secrets, save_secrets
+from ..credentials import credentials_path, kaggle_secrets, login_source, save_secrets
+from ..files import atomic_write
 from ..models import Account
-from ..providers import RemoteError, connect, safe_message
-from ..providers.ssh import import_host_keys
-from ..store import atomic_write, config_path
+from ..paths import config_path
+from ..providers import ERRORS, RemoteError, adapter, safe_message
+from ..providers.ssh_connection import SshConnection, import_host_keys
 from .common import client, output, save_settings
 from .views import account_list
 
@@ -26,7 +26,6 @@ SECRET_FLAGS = {
     "kaggle": ("--credentials", "--enter-key"),
     "ssh": ("--key", "--password-file", "--enter-password"),
 }
-PROVIDER_NAMES = {"kaggle": "Kaggle", "ssh": "SSH"}
 
 
 def initialize(
@@ -145,7 +144,7 @@ def _check_secret_flags(provider: str, given: dict[str, object]) -> None:
     for owner, flags in SECRET_FLAGS.items():
         mine = [flag for flag in used if flag in flags]
         if mine and provider != owner:
-            raise ValueError(f"{mine[0]} applies to {PROVIDER_NAMES[owner]} accounts only")
+            raise ValueError(f"{mine[0]} applies to {adapter(owner).title} accounts only")
         if len(mine) > 1:
             raise ValueError(f"Choose one of {', '.join(flags)}")
 
@@ -319,11 +318,10 @@ def account_add(
     devices = _gpu_indexes(gpus)
     if isinstance(devices, list) and gpu_limit is None:
         gpu_limit = len(devices)
-    secrets = (
-        _kaggle_secrets(user, credentials, enter_key)
-        if provider == "kaggle"
-        else _ssh_secrets(user, key, password_file, enter_password)
-    )
+    # Only the provider's own secret options can be given (checked above): the other reader finds none.
+    secrets = _kaggle_secrets(user, credentials, enter_key)
+    if secrets is None:
+        secrets = _ssh_secrets(user, key, password_file, enter_password)
 
     def placed(config):
         return _placed(
@@ -355,7 +353,7 @@ def account_add(
     config = save_settings(ctx, accounts=lambda saved: [a.model_dump() for a in placed(saved)[1]])
     result["accounts"] = [a.id for a in config.accounts]
     if trust_new_host:
-        result.update(connect(config.account(account.id), config).connection.trust_host())
+        result.update(SshConnection(config.account(account.id)).trust_host())
     output(ctx).emit(result)
 
 
@@ -489,16 +487,14 @@ def quota(ctx: typer.Context, account: str | None = None):
 def _credentials_source(account) -> str:
     """Where an account's login comes from; never the secret itself."""
     try:
-        if saved := account_secrets(account.id):
-            return "credentials file: " + ", ".join(sorted(saved))
+        kind, found = login_source(account)
     except ValueError as error:
         return f"error: {error}"
-    older = account.credentials or (account.ssh and (account.ssh.key or account.ssh.password_file))
-    if older:
-        return f"file named in config.json: {older}"
-    return (
-        "Kaggle's default (~/.kaggle, KAGGLE_*)" if account.provider == "kaggle" else "ssh-agent and ~/.ssh"
-    )
+    if kind == "saved":
+        return "credentials file: " + ", ".join(sorted(found))
+    if kind != "default":
+        return f"file named in config.json: {found}"
+    return adapter(account.provider).default_login
 
 
 def doctor(ctx: typer.Context, offline: bool = False):

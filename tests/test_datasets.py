@@ -239,8 +239,7 @@ def test_cancelling_clears_a_suggested_copy(two_accounts):
     assert "suggested_account" not in summary and "suggested_transfer" not in summary
 
 
-def test_failover_prefers_an_account_that_can_read_the_data(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_failover_prefers_an_account_that_can_read_the_data(tmp_path):
     config = make_config(tmp_path, "tester", "second", "third", failover="ask")
     backends = {user: FakeProvider(config.state_dir, user) for user in ("tester", "second", "third")}
     client = Client(config=config, providers={f"kaggle:{user}": b for user, b in backends.items()})

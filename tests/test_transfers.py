@@ -19,14 +19,15 @@ from types import SimpleNamespace
 import fake_ssh
 import paramiko
 import pytest
-from fake_ssh import PASSPHRASE, TWICE, LocalSftp, LocalSsh, known_key, run, ssh_account, trust
+from fake_ssh import PASSPHRASE, TWICE, LocalSftp, LocalSsh, known_key, ssh_account, trust
 from typer.testing import CliRunner
 
 from compute_runner import Client, JobSpec
 from compute_runner.bundle import bundle_payload, snapshot_bundle
 from compute_runner.cli import app
-from compute_runner.providers import RemoteError, ssh, ssh_remote
-from compute_runner.providers.ssh import CHUNK, SshConnection, known_hosts_path
+from compute_runner.providers import RemoteError, ssh_connection, ssh_remote
+from compute_runner.providers.ssh import CHUNK
+from compute_runner.providers.ssh_connection import SshConnection, known_hosts_path
 from compute_runner.results import OutputSink
 
 # Their fixtures, found by pytest under these names.
@@ -113,9 +114,9 @@ def test_d11_a_part_of_another_archive_is_not_resumed(lab, bundle):
     part = bundle.folder / "payload.zip.part"
     for left in (b"x" * CHUNK, bundle.local.read_bytes() + b"more"):  # Other bytes; longer than the archive.
         part.write_bytes(left)
-        assert lab.machine._call("part", path=str(part))["bytes"] == len(left)
+        assert lab.machine.helper.call("part", path=str(part))["bytes"] == len(left)
         sftp = with_sftp(lab.machine, CountingSftp(lab.machine.home))
-        lab.machine._upload(bundle.local, str(bundle.folder / "payload.zip"), "Uploading")
+        lab.machine.helper.upload(bundle.local, str(bundle.folder / "payload.zip"), "Uploading")
         assert sftp.modes == ["wb"] and sftp.sent == size
         assert (bundle.folder / "payload.zip").read_bytes() == bundle.local.read_bytes()
 
@@ -145,7 +146,7 @@ def test_d11_downloads_read_only_wanted_files_and_hash_them_here(lab):
     (working / "outputs/model.pt").write_bytes(b"weights")
     (working / "project/train.py").write_text("print(1)\n")  # A project copy the queue holds already.
     (working.parent / "run.log").write_text("done\n")
-    listed = lab.machine._call("files", root=str(working))["files"]
+    listed = lab.machine.helper.call("files", root=str(working))["files"]
     assert {item["name"] for item in listed} == {"outputs/model.pt", "project/train.py"}
     assert all(set(item) == {"name", "bytes", "mtime_ns"} for item in listed)  # Nothing hashed there.
     sftp = with_sftp(lab.machine, CountingSftp(lab.machine.home))
@@ -292,7 +293,7 @@ def test_d11_a_cancel_stops_a_run_whose_environment_is_being_built(tmp_path, qui
         fcntl.flock(lock, fcntl.LOCK_EX)  # Another run's build: this run's step waits for it.
         thread = threading.Thread(target=lambda: found.update(result=supervised(folder)))
         thread.start()
-        marker = waited(lambda: (ssh_remote._read_json(folder / "state.json") or {}).get("marker"))
+        marker = waited(lambda: ssh_remote.read_json(folder / "state.json", {}).get("marker"))
         waited(lambda: ssh_remote._members(marker, None))  # The step is a process of the run.
         (folder / "cancel").touch()
         cancelled = time.monotonic()
@@ -334,14 +335,14 @@ def test_d11_old_helper_versions_go_unless_a_process_runs_them(lab):
     process = subprocess.Popen([sys.executable, "-c", SLEEPER, str(running)])
     try:
         lab.machine.info()  # The first call uploads this version and prunes the others.
-        assert not unused.exists() and running.exists() and lab.machine._helper_path().startswith(str(lib))
+        assert not unused.exists() and running.exists() and lab.machine.helper.script().startswith(str(lib))
     finally:
         process.kill()
         process.wait()
     # Another runner, whose version was pruned meanwhile, uploads it again after one passing failure.
     other = LocalSsh(lab.machine.account, lab.client.config.state_dir, lab.machine.home)
     other.info()
-    Path(other._helper_path()).unlink()
+    Path(other.helper.script()).unlink()
     with pytest.raises(RemoteError, match="the helper .* is gone") as pruned:
         other.info()
     assert not pruned.value.definitive
@@ -465,7 +466,7 @@ class FakeClient:
         pass
 
     def connect(self, host, port, username, sock=None, **_):
-        name, key = ssh._host_key_name(host, port), self.hosts.keys[host]
+        name, key = ssh_connection._host_key_name(host, port), self.hosts.keys[host]
         known = self.known.lookup(name)
         if known is None:
             self.policy.missing_host_key(self, name, key)  # RejectPolicy refuses.
@@ -488,22 +489,21 @@ def hosts(monkeypatch, tmp_path):
     found = FakeHosts()
     monkeypatch.setattr(paramiko, "SSHClient", lambda: FakeClient(found))
     monkeypatch.setattr(paramiko, "Transport", lambda connection: FakeTransport(found, connection))
-    monkeypatch.setattr(ssh.socket, "create_connection", lambda address, timeout: FakeConnection(address[0]))
+    monkeypatch.setattr(
+        ssh_connection.socket, "create_connection", lambda address, timeout: FakeConnection(address[0])
+    )
     return found
 
 
-def jumping(tmp_path, monkeypatch):
-    """The connection to an SSH account's machine behind the jump host, with its settings beside tmp_path."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def jumping():
+    """The connection to an SSH account's machine behind the jump host."""
     account = ssh_account()
     settings = account.ssh.model_copy(update={"jump": "hop@jump.example:2222"})
     return SshConnection(account.model_copy(update={"ssh": settings}))
 
 
-def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_channel(
-    tmp_path, monkeypatch, hosts
-):
-    machine = jumping(tmp_path, monkeypatch)
+def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_channel(hosts):
+    machine = jumping()
     with pytest.raises(RemoteError, match=r"\[jump.example\]:2222 is not a known host"):
         machine.client()
     found = machine.trust_host()
@@ -524,38 +524,35 @@ def test_d11_the_jump_connection_checks_both_host_keys_and_routes_through_a_chan
     # A changed machine key is refused behind the jump host too, and the jump login is closed.
     keys[MACHINE[0]] = paramiko.ECDSAKey.generate()
     with pytest.raises(RemoteError, match="host key of lab.example does not match"):
-        jumping(tmp_path, monkeypatch).client()
+        jumping().client()
     assert hosts.clients[-2].closed
 
 
-def test_d11_jump_through_the_cli(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_d11_jump_through_the_cli(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
     add = ["--json", "account", "add", "ssh", "lab", "--host", "10.0.0.5", "--login", "me"]
-    assert CliRunner().invoke(app, [*add, "--jump", "hop@bastion.example:2222"]).exit_code == 0
+    cli(*add, "--jump", "hop@bastion.example:2222")
     assert Client().config.account("ssh:lab").ssh.jump_hop == ("hop", "bastion.example", 2222)
     bad = CliRunner().invoke(app, [*add, "--jump", "bastion.example"])
     assert bad.exit_code != 0 and "USER@HOST" in str(bad.exception)
-    assert (
-        CliRunner().invoke(app, ["--json", "account", "add", "ssh", "lab", "--jump", "none"]).exit_code == 0
-    )
+    cli("--json", "account", "add", "ssh", "lab", "--jump", "none")
     assert Client().config.account("ssh:lab").ssh.jump is None
 
 
-def test_d11_account_export_and_import_keep_the_jump_hosts_keys(computer, tmp_path):
+def test_d11_account_export_and_import_keep_the_jump_hosts_keys(computer, tmp_path, cli):
     computer("old")
     machine = ["ssh", "lab", "--host", "lab.example", "--login", "me", "--jump", "hop@jump.example:2222"]
-    run("account", "add", *machine, "--enter-password", input="hunter2\n")
+    cli("--json", "account", "add", *machine, "--enter-password", input="hunter2\n")
     lab_key, jump_key = paramiko.ECDSAKey.generate(), paramiko.ECDSAKey.generate()
     trust(known_hosts_path(), "lab.example", lab_key)
     file = tmp_path / "without.export"
-    assert run("account", "export", str(file), input=TWICE)["without_host_keys"] == ["ssh:lab"]
+    assert cli("--json", "account", "export", str(file), input=TWICE)["without_host_keys"] == ["ssh:lab"]
     trust(known_hosts_path(), "[jump.example]:2222", jump_key)
     file = tmp_path / "accounts.export"
-    assert "without_host_keys" not in run("account", "export", str(file), input=TWICE)
+    assert "without_host_keys" not in cli("--json", "account", "export", str(file), input=TWICE)
 
     computer("new")
-    imported = run("account", "import", str(file), input=PASSPHRASE + "\n")
+    imported = cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     assert imported["host_keys"] == imported["jump_host_keys"] == {"ssh:lab": "saved"}
     assert known_key("[jump.example]:2222") == {jump_key.get_name(): jump_key}
     assert known_key("lab.example") == {lab_key.get_name(): lab_key}

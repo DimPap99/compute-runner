@@ -16,10 +16,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .files import atomic_json, file_lock
 from .models import Account
-from .store import atomic_json, config_path, file_lock
-
-FIELDS = {"kaggle": {"username", "key", "token"}, "ssh": {"key", "password", "passphrase"}}
+from .paths import config_path
+from .providers import ADAPTERS, adapter
 
 
 def credentials_path() -> Path:
@@ -43,9 +43,10 @@ def account_secrets(account_id: str) -> dict:
     """The saved secrets of one account, or {} when it has none (the provider's defaults apply)."""
     found = {key.casefold(): value for key, value in _load().items()}.get(account_id.casefold(), {})
     provider = account_id.split(":", 1)[0].casefold()
-    unknown = set(found) - FIELDS.get(provider, set()) if isinstance(found, dict) else None
+    fields = adapter(provider).secret_fields if provider in ADAPTERS else frozenset()
+    unknown = set(found) - fields if isinstance(found, dict) else None
     if unknown is None or unknown or not all(isinstance(value, str) for value in found.values()):
-        allowed = ", ".join(sorted(FIELDS.get(provider, ())))
+        allowed = ", ".join(sorted(fields))
         raise ValueError(f"Credentials of {account_id} in {credentials_path()} take text fields: {allowed}")
     return found
 
@@ -76,16 +77,33 @@ def save_secrets(account_id: str, secrets: dict | None) -> Path:
     return path
 
 
-def login_secrets(account: Account) -> dict:
-    """The secrets an account logs in with: its credentials file entry, else the key, password or
-    credentials file an older configuration names; {} when the provider's defaults apply."""
+def login_source(account: Account) -> tuple[str, dict | Path | None]:
+    """Where an account's login comes from, the first found: ("saved", its credentials file entry),
+    else a file an older configuration names, ("credentials", Kaggle's credentials file),
+    ("password", an SSH password file) or ("key", an SSH key); else ("default", None), the
+    provider's own discovery."""
     if secrets := account_secrets(account.id):
-        return secrets
-    if account.credentials is not None:
-        return kaggle_secrets(account.credentials.expanduser().read_text())
-    if account.ssh and account.ssh.password_file is not None:
-        return {"password": account.ssh.password_file.expanduser().read_text().rstrip("\n")}
-    return {"key": str(account.ssh.key)} if account.ssh and account.ssh.key else {}
+        return "saved", secrets
+    ssh = account.ssh
+    named = [
+        ("credentials", account.credentials),
+        ("password", ssh and ssh.password_file),
+        ("key", ssh and ssh.key),
+    ]
+    return next(((kind, path) for kind, path in named if path is not None), ("default", None))
+
+
+def login_secrets(account: Account) -> dict:
+    """The secrets an account logs in with, from where login_source says; {} when the provider's
+    defaults apply."""
+    kind, found = login_source(account)
+    if kind == "credentials":
+        return kaggle_secrets(found.expanduser().read_text())
+    if kind == "password":
+        return {"password": found.expanduser().read_text().rstrip("\n")}
+    if kind == "key":
+        return {"key": str(found)}
+    return found if kind == "saved" else {}
 
 
 def kaggle_secrets(text: str) -> dict:

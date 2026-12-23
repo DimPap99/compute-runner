@@ -48,6 +48,7 @@ if "unpack_bundle" not in globals():
         mark_phase,
         nvidia_smi,
         own_cgroup,
+        read_json,
         read_phases,
         tree_size,
         unpack_bundle,
@@ -62,18 +63,11 @@ MARKER = "KGR_RUN_MARKER"
 # Exit status of a command that failed for a passing reason (see __main__).
 TRANSIENT_EXIT = 3
 # Exit status of a helper call whose helper file is gone: the command line that calls the helper
-# checks for the file first (SshProvider._call). Not one the helper gives: Python exits with 1 on an
+# checks for the file first (ssh.RemoteHelper.call). Not one the helper gives: Python exits with 1 on an
 # error and 2 when it cannot open a script (own knowledge).
 HELPER_GONE_EXIT = 4
 # The work directory's folder of shared virtual environments (see Environment).
 ENVIRONMENTS = "envs"
-
-
-def _read_json(path):
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def _command_line(pid):
@@ -201,7 +195,7 @@ def start(run, env):
         os.mkdir(run / "started")
     except FileExistsError:
         return {"started": False}
-    scope = run_scope(_read_json(run / "run.json") or {})
+    scope = run_scope(read_json(run / "run.json", {}))
     arguments = json.dumps({"run": str(run), "env": env, "scope": scope is not None})
     with open(run / "run.log", "ab") as log:
         process = subprocess.Popen(
@@ -506,7 +500,7 @@ def status(run):
     run = Path(run)
     if not run.is_dir():
         return {"missing": True}
-    record = _read_json(run / "state.json")
+    record = read_json(run / "state.json")
     if record is None:
         if not (run / "started").is_dir():
             return {"state": "staged"}
@@ -515,7 +509,7 @@ def status(run):
         return {"state": "queued"}
     if record["state"] == "running" and not _alive(record["pid"]):
         # The supervisor may have recorded its result and exited since the first read.
-        record = _read_json(run / "state.json") or record
+        record = read_json(run / "state.json") or record
         if record["state"] == "running":
             return _lost(
                 run,
@@ -548,7 +542,7 @@ def cancel(run):
     """
     run = Path(run)
     (run / "cancel").touch()
-    record = _read_json(run / "state.json")
+    record = read_json(run / "state.json")
     if record and record["state"] == "running" and record.get("supervised") and _alive(record["pid"]):
         try:
             os.kill(record["pid"], signal.SIGTERM)
@@ -566,7 +560,7 @@ def runs(root):
     """
     found = {}
     for run, record in _live_runs(root):
-        settings = _read_json(run / "run.json") or {}
+        settings = read_json(run / "run.json", {})
         found[run.name] = {
             "resource": "gpu" if settings.get("gpu") else "cpu",
             "gpu": record.get("gpu"),
@@ -629,7 +623,7 @@ def gpu_use(live):
 def _live_runs(root):
     """(folder, state.json record) of each run below root whose supervisor is alive."""
     for run in Path(root).iterdir() if Path(root).is_dir() else []:
-        record = _read_json(run / "state.json")
+        record = read_json(run / "state.json")
         if record is not None and record["state"] == "running" and _alive(record["pid"]):
             yield run, record
 
@@ -712,7 +706,7 @@ def remove(root, kind, name):
         return {"removed": False}
     if kind == "environment":
         return _remove_environment(Path(root), target)
-    record = _read_json(target / "state.json") if kind == "run" else None
+    record = read_json(target / "state.json") if kind == "run" else None
     if record and record["state"] == "running" and _alive(record["pid"]):
         raise ValueError(f"Run {name} is still running")
     _remove_tree(target)

@@ -1,6 +1,10 @@
 """Source file lists in job records (docs/measurements.md, "Data audit").
 
-Usage: python measure2.py QUEUE_COPY, a copy of queue.sqlite3. The run of 2026-12-22 used db/q.sqlite3.
+Usage: python measure2.py QUEUE_COPY, a copy of queue.sqlite3. The run of 2026-12-22 used db/q.sqlite3
+and measured HEAD a83f0a4.
+
+It does not run on today's code: since e917596 JobRecord refuses the keys of records written before
+it, such as last_polled_at, and records written since hold no source file lists to count.
 """
 
 import json

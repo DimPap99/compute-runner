@@ -14,37 +14,16 @@ import nbformat
 import pytest
 import requests
 import urllib3
-from typer.testing import CliRunner
 
 from compute_runner import Account, JobSpec
 from compute_runner.bundle import bundle_payload
-from compute_runner.cli import app
 from compute_runner.models import Attempt
 from compute_runner.providers import RemoteError
 from compute_runner.providers.downloads import download_outputs
 from compute_runner.providers.kaggle import READ_TIMEOUT, KaggleProvider
 from compute_runner.results import JobOutputs
 
-from conftest import due, staged_launcher
-
-
-def agent_cli(code=0):
-    runner = CliRunner()
-
-    def command(*args):
-        result = runner.invoke(app, ["agent", *map(str, args)])
-        assert result.exit_code == code, (result.output, result.exception)
-        return json.loads(result.stdout)
-
-    return command
-
-
-def finish(client, backend, state="COMPLETE", error=None):
-    for job in client.list():
-        if job.remote_ref in backend.remote:
-            backend.remote[job.remote_ref] = dict(state=state, error=error)
-            due(client, job.id)
-    client.worker().tick()
+from conftest import finish, staged_launcher
 
 
 @pytest.fixture
@@ -69,20 +48,19 @@ def workload(tmp_path):
     return config
 
 
-def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
+def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch, cli):
     client, backend, _ = setup
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    cli.use(client)
     monkeypatch.chdir(workload.parent)
-    command = agent_cli()
-    preview = command("submit", workload, "--request-key", "exp-1", "--dry-run")
+    preview = cli("agent", "submit", workload, "--request-key", "exp-1", "--dry-run")
     assert preview["total"] == 3 and preview["gpu_jobs"] == 1 and client.list() == []
 
-    batch = command("submit", workload, "--request-key", "exp-1")
+    batch = cli("agent", "submit", workload, "--request-key", "exp-1")
     batch_id = batch["batch_id"]
     assert [j["name"] for j in batch["jobs"]] == ["prep", "train", "explore"]
     assert [j["resource"] for j in batch["jobs"]] == ["cpu", "NvidiaTeslaT4", "cpu"]
     # An interrupted call is replayed, not duplicated.
-    assert command("submit", workload, "--request-key", "exp-1")["replayed"]
+    assert cli("agent", "submit", workload, "--request-key", "exp-1")["replayed"]
 
     client.worker().tick()
     kinds = sorted(push["kernel_type"] for push in backend.pushes)
@@ -90,33 +68,35 @@ def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
     gpu = next(push for push in backend.pushes if push["enable_gpu"])
     assert gpu["machine_shape"] == "NvidiaTeslaT4" and gpu["enable_internet"]
 
-    changes = command("changes", "--batch", batch_id, "--after", 0)
+    changes = cli("agent", "changes", "--batch", batch_id, "--after", 0)
     assert {j["state"] for j in changes["jobs"]} == {"remote_queued"}
     cursor = changes["cursor"]
-    assert command("changes", "--batch", batch_id, "--after", cursor)["jobs"] == []
+    assert cli("agent", "changes", "--batch", batch_id, "--after", cursor)["jobs"] == []
 
     # Running: logs are a live snapshot, reused for poll_seconds unless refreshed.
     train_id = batch["jobs"][1]["id"]
-    assert command("logs", train_id)["live"]
+    assert cli("agent", "logs", train_id)["live"]
     backend.live_text = "epoch 1\nepoch 2\n"
-    assert command("logs", train_id)["text"] == "epoch 1\n" and backend.live_calls == 1
-    assert command("logs", train_id, "--refresh")["text"].endswith("epoch 2\n") and backend.live_calls == 2
+    assert cli("agent", "logs", train_id)["text"] == "epoch 1\n" and backend.live_calls == 1
+    assert (
+        cli("agent", "logs", train_id, "--refresh")["text"].endswith("epoch 2\n") and backend.live_calls == 2
+    )
 
     # Nothing has finished, so a short wait times out without an error exit.
-    waited = command("wait", "--batch", batch_id, "--timeout", 0)
+    waited = cli("agent", "wait", "--batch", batch_id, "--timeout", 0)
     assert waited["timed_out"] and not waited["settled"]
 
     finish(client, backend)
-    waited = command("wait", "--batch", batch_id, "--timeout", 5)
+    waited = cli("agent", "wait", "--batch", batch_id, "--timeout", 5)
     assert waited["settled"] and waited["counts"] == {"succeeded": 3}
     assert all(j["downloads"] == "complete" for j in waited["jobs"])
-    changed = command("changes", "--batch", batch_id, "--after", cursor)
+    changed = cli("agent", "changes", "--batch", batch_id, "--after", cursor)
     assert {j["state"] for j in changed["jobs"]} == {"succeeded"}
 
     # The run folder was fixed at submission, beside the job's code, and the worker filled it.
     run_dir = Path(batch["jobs"][1]["run_dir"])
     assert run_dir.parent == workload.parent / "project/results/train" and run_dir.name.startswith("001_")
-    outputs = command("outputs", train_id[:10])
+    outputs = cli("agent", "outputs", train_id[:10])
     assert outputs["downloads"] == "complete"
     assert outputs["files"] == [{"path": "outputs/result.json", "bytes": 12}]
     assert json.loads((run_dir / "outputs/result.json").read_text()) == {"ok": True}
@@ -127,13 +107,13 @@ def test_llm_submit_monitor_wait_and_read_results(setup, workload, monkeypatch):
     )
 
     # A finished job's log is the run.log its download saved: no second copy, no remote read.
-    finished_log = command("logs", train_id)
+    finished_log = cli("agent", "logs", train_id)
     assert (
         not finished_log["fetched"] and not finished_log["live"] and finished_log["text"] == "example log\n"
     )
     assert finished_log["path"] == str(run_dir / "run.log")
     # A refresh still reads the provider, into the private cache.
-    refreshed = command("logs", train_id, "--refresh")
+    refreshed = cli("agent", "logs", train_id, "--refresh")
     assert refreshed["fetched"] and refreshed["path"] != finished_log["path"]
 
 
@@ -316,7 +296,7 @@ def backend_with(api, tmp_path):
 
 def test_live_log_snapshot_ends_when_stream_goes_idle(tmp_path):
     api = StreamApi([{"data": "step 1\n"}, {"stream_name": "meta"}, {"data": "step 2\n"}], read_timeout())
-    assert backend_with(api, tmp_path).live_log("tester/k", idle_seconds=3) == "step 1\nstep 2\n"
+    assert backend_with(api, tmp_path)._live_log("tester/k", idle_seconds=3) == "step 1\nstep 2\n"
     assert api.timeouts == [3, 3, 3] and api.closed and READ_TIMEOUT.get() == 90
 
 
@@ -347,7 +327,7 @@ def test_live_log_is_bounded_for_chatty_runs(tmp_path, monkeypatch):
     clock = iter(range(100))
     monkeypatch.setattr(time, "monotonic", lambda: next(clock))
     api = StreamApi({"data": f"{i}\n"} for i in range(10**6))
-    text = backend_with(api, tmp_path).live_log("tester/k", max_seconds=5)
+    text = backend_with(api, tmp_path)._live_log("tester/k", max_seconds=5)
     assert text == "0\n1\n2\n3\n4\n" and api.closed
 
 
@@ -377,21 +357,19 @@ def test_push_reference_case_differences_are_accepted(setup):
     assert client.get(job.id).attempts[-1].state == "accepted"
 
 
-def test_structured_errors_for_common_llm_mistakes(setup, tmp_path, monkeypatch):
+def test_structured_errors_for_common_llm_mistakes(setup, tmp_path, monkeypatch, cli):
     client, _, _ = setup
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+    cli.use(client)
     monkeypatch.chdir(tmp_path)
-    fail = agent_cli(code=1)
-    assert fail("changes", "--batch", "nope")["error"] == "No batch nope"
-    assert "Expected one matching job" in fail("outputs", "nope")["error"]
+    assert cli("agent", "changes", "--batch", "nope", code=1)["error"] == "No batch nope"
+    assert "Expected one matching job" in cli("agent", "outputs", "nope", code=1)["error"]
     broken = tmp_path / "broken.ipynb"
     broken.write_text(
         json.dumps({"cells": [{"cell_type": "code"}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5})
     )
-    assert (
-        "Invalid notebook broken.ipynb" in fail("submit", broken, "--request-key", "nb", "--dry-run")["error"]
-    )
-    assert fail("wait", "--timeout", 1)["error"] == "Select either job IDs or a batch"
+    submitted = cli("agent", "submit", broken, "--request-key", "nb", "--dry-run", code=1)
+    assert "Invalid notebook broken.ipynb" in submitted["error"]
+    assert cli("agent", "wait", "--timeout", 1, code=1)["error"] == "Select either job IDs or a batch"
     assert client.list() == []
 
 

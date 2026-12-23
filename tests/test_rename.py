@@ -5,8 +5,8 @@ from typer.testing import CliRunner
 
 from compute_runner import Client, Config, JobSpec, service
 from compute_runner.cli import app
-from compute_runner.paths import APP_NAME, LEGACY_APP_NAME, application_dir
-from compute_runner.store import atomic_json, config_path
+from compute_runner.files import atomic_json
+from compute_runner.paths import APP_NAME, LEGACY_APP_NAME, application_dir, config_path
 
 
 @pytest.fixture

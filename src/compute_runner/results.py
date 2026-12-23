@@ -9,18 +9,26 @@ never create, move or rename them.
 from __future__ import annotations
 
 import fnmatch
-import json
 import logging
+import math
 from datetime import datetime
 from pathlib import Path
 
 from .bundle import bundle_manifest
+from .files import atomic_json, atomic_write
 from .history import UsageHistory
 from .models import Config, JobRecord, JobSpec
 from .paths import experiment_folder, run_number
-from .runtime import USAGE_FILE, USAGE_FOLDER, failure_cause, file_digest, safe_relative, verify_files
-from .security import redact_secrets
-from .store import atomic_json, atomic_write
+from .runtime import (
+    USAGE_FILE,
+    USAGE_FOLDER,
+    failure_cause,
+    file_digest,
+    read_json,
+    safe_relative,
+    verify_files,
+)
+from .security import redact_secrets, redacted_env_record
 
 logger = logging.getLogger(__name__)
 RUN_RECORD = "job.json"
@@ -42,12 +50,22 @@ def results_root(spec: JobSpec, config: Config) -> Path:
 
 
 def experiment_dir(spec: JobSpec, config: Config) -> Path:
-    return results_root(spec, config) / experiment_folder(spec.name)
+    """The folder of the workload's runs; refused when it or its parent is the source folder."""
+    folder = results_root(spec, config) / experiment_folder(spec.name)
+    # Run folders would land in the source, and later snapshots would upload them.
+    if spec.source.is_dir() and spec.source.resolve() in {folder.parent.resolve(), folder.resolve()}:
+        raise ValueError("results_dir must not be the source folder itself or its experiment folder")
+    return folder
+
+
+def run_dir(job: JobRecord) -> Path | None:
+    """The job's run folder in its experiment folder; None for a job saved before run folders."""
+    return None if job.legacy_folder else job.result_dir
 
 
 def outputs_dir(job: JobRecord) -> Path:
     """The local copy of what the workload wrote to KGR_OUTPUT_DIR."""
-    return job.result_dir / "outputs" / ("outputs" if job.run is None else "")
+    return job.result_dir / "outputs" / ("outputs" if job.legacy_folder else "")
 
 
 def derived_source(reference: str, job_of) -> Path:
@@ -152,7 +170,7 @@ class JobOutputs(OutputSink):
 
     def place(self, name):
         # Jobs saved before run folders kept every remote file under outputs/.
-        return "outputs/" + name if self.job.run is None else super().place(name)
+        return "outputs/" + name if self.job.legacy_folder else super().place(name)
 
     def saved(self, name, target, sha256):
         if name == USAGE_FILE:  # Before its receipt, so a failure here fetches it again.
@@ -163,10 +181,7 @@ class JobOutputs(OutputSink):
     def _record_usage(self, path: Path) -> None:
         """Keep the run's usage in the queue. A failed run's provisional cause, workload (Kaggle
         reports no cause), becomes the one its usage shows (runtime.failure_cause)."""
-        try:
-            usage = json.loads(path.read_text())
-        except (OSError, ValueError):
-            usage = None
+        usage = read_json(path)
         if not isinstance(usage, dict):
             logger.warning("%s is not a usage record; its figures are not kept", path)
             return
@@ -177,10 +192,17 @@ class JobOutputs(OutputSink):
         self.history.record_usage(self.job, attempt.number, usage)
 
 
+def record_provenance(job: JobRecord) -> None:
+    """Write provenance.json beside the outputs of a job saved before run folders; run folders get
+    job.json from publish instead."""
+    if job.legacy_folder:
+        atomic_json(job.result_dir / "provenance.json", redacted_env_record(job.model_dump(mode="json")))
+
+
 def listed_outputs(job: JobRecord):
     """(root, [(path relative to root, bytes)]) for a job's downloaded files; logs and records excluded."""
-    root = job.result_dir / "outputs" if job.run is None else job.result_dir
-    folders = [root] if job.run is None else [root / "outputs", root / "working"]
+    root = job.result_dir / "outputs" if job.legacy_folder else job.result_dir
+    folders = [root] if job.legacy_folder else [root / "outputs", root / "working"]
     files = sorted(
         (path.relative_to(root).as_posix(), path.stat().st_size)
         for folder in folders
@@ -198,9 +220,9 @@ def verified_checkpoint(folder: Path) -> str:
     """
     manifest = folder / "latest.json"
     try:
-        metadata = json.loads(manifest.read_text())
+        metadata = read_json(manifest)
         name, expected = metadata["file"], metadata["sha256"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         raise ValueError(f"No readable checkpoint manifest at {manifest}") from None
     if not isinstance(name, str) or Path(name).name != name or name == "latest.json":
         raise ValueError(f"Unsafe checkpoint name in {manifest}")
@@ -210,8 +232,15 @@ def verified_checkpoint(folder: Path) -> str:
     return name
 
 
-def _time(value):
-    return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds") if value else None
+def local_time(when: float | None, *, minutes: bool = False) -> str | None:
+    """A Unix time as a local ISO time to the second, or with minutes rounded to the minute, so a
+    reason that names it changes only when the expectation does. None without a time, or for one
+    nothing estimates (infinity)."""
+    if not when or not math.isfinite(when):
+        return None
+    if minutes:
+        when = round(when / 60) * 60
+    return datetime.fromtimestamp(when).astimezone().isoformat(timespec="minutes" if minutes else "seconds")
 
 
 def run_record(job: JobRecord, usage: list[dict] = ()) -> dict:
@@ -230,8 +259,8 @@ def run_record(job: JobRecord, usage: list[dict] = ()) -> dict:
         error=job.error,
         account=job.account,
         url=job.url,
-        submitted_at=_time(job.created_at),
-        finished_at=_time(job.finished_at),
+        submitted_at=local_time(job.created_at),
+        finished_at=local_time(job.finished_at),
         parent_id=job.parent_id,
         command={
             key: item
@@ -257,7 +286,13 @@ def run_record(job: JobRecord, usage: list[dict] = ()) -> dict:
         downloads=job.download_state,
         download_error=job.download_error,
         attempts=[
-            dict(number=a.number, account=a.account, url=a.url, state=a.state, started_at=_time(a.started_at))
+            dict(
+                number=a.number,
+                account=a.account,
+                url=a.url,
+                state=a.state,
+                started_at=local_time(a.started_at),
+            )
             | ({"cause": a.cause} if a.cause else {})
             for a in job.attempts
         ],
@@ -309,11 +344,8 @@ def _other_runs(folder: Path, jobs: list[JobRecord]) -> list[dict]:
     for path in sorted(folder.iterdir()):
         if path.name in known or run_number(path.name) is None:
             continue
-        try:
-            record = json.loads((path / RUN_RECORD).read_text())
-        except (OSError, ValueError):  # Not written yet, or not a run folder of ours.
-            continue
-        if _run_shaped(record):
+        record = read_json(path / RUN_RECORD)
+        if _run_shaped(record):  # Else not written yet, or not a run folder of ours.
             found.append(record)
     return found
 
@@ -343,13 +375,13 @@ def publish(store) -> None:
         except ValueError:  # The queue was replaced; rewrite everything.
             cursor, more, jobs = store.changes(after=0, limit=100)
         for job in jobs:
-            if job.run is None:
+            if (folder := run_dir(job)) is None:
                 continue
-            folders.add(job.result_dir.parent)
+            folders.add(folder.parent)
             try:
-                atomic_json(job.result_dir / RUN_RECORD, run_record(job, history.usage(job.id)))
+                atomic_json(folder / RUN_RECORD, run_record(job, history.usage(job.id)))
             except OSError as error:
-                logger.warning("Could not write %s: %s", job.result_dir / RUN_RECORD, error)
+                logger.warning("Could not write %s: %s", folder / RUN_RECORD, error)
         if not more:
             break
     for folder in folders:

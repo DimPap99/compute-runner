@@ -43,3 +43,8 @@ def run_folder(number: int, created: float) -> str:
 def run_number(folder: str) -> int | None:
     match = re.match(r"(\d+)_", folder)
     return int(match.group(1)) if match else None
+
+
+def config_path() -> Path:
+    """The configuration file: accounts and worker settings, without secrets."""
+    return application_dir("CONFIG") / "config.json"

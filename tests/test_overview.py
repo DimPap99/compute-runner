@@ -3,19 +3,8 @@
 import json
 import time
 
-from typer.testing import CliRunner
-
-from compute_runner.cli import app
 from compute_runner.providers import RemoteError
 from compute_runner.worker import DISCOVERY
-
-
-def cli(client, monkeypatch, *args):
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
-    monkeypatch.setenv("COLUMNS", "200")
-    result = CliRunner().invoke(app, list(args))
-    assert result.exit_code == 0, (result.output, result.exception)
-    return result.output
 
 
 def test_running_lists_this_queues_runs_then_others_once_each_in_account_order(two_accounts):
@@ -59,22 +48,22 @@ def test_free_slots_are_unknown_until_checked_and_none_once_gpu_time_is_spent(tw
     assert second["gpu"] == {"used": 0, "limit": 1, "free": 0} and second["cpu"]["free"] == 5
 
 
-def test_gpus_table_totals_every_account_and_marks_lower_bounds(two_accounts, monkeypatch):
+def test_gpus_table_totals_every_account_and_marks_lower_bounds(two_accounts, cli):
     client, home, other, spec = two_accounts
+    cli.use(client)
     client.submit(spec.model_copy(update={"gpu": True}))
     client.worker().tick()
-    totals = json.loads(cli(client, monkeypatch, "--json", "gpus", "--live"))["totals"]
+    totals = cli("--json", "gpus", "--live")["totals"]
     assert totals["gpu"] == {"used": 1, "limit": 2, "free": 1}
     assert totals["gpu_quota_seconds"] == 200000 and totals["complete"]
-    table = cli(client, monkeypatch, "gpus")
+    table = cli("gpus", text=True)
     assert "kaggle:other" in table and "never" in table and ">=0" in table and ">=27.8h" in table
     assert "kaggle:other: not checked yet" in table and "--live asks the providers now" in table
 
 
-def test_running_table_shows_names_and_errors_as_written_and_says_when_discovery_is_old(
-    two_accounts, monkeypatch
-):
+def test_running_table_shows_names_and_errors_as_written_and_says_when_discovery_is_old(two_accounts, cli):
     client, home, other, spec = two_accounts
+    cli.use(client)
     client.submit(spec.model_copy(update={"name": "[bold]sweep[/bold]", "gpu": True}))
     client.worker().tick()
     saved = client.config.state_dir / DISCOVERY
@@ -82,11 +71,11 @@ def test_running_table_shows_names_and_errors_as_written_and_says_when_discovery
     found["kaggle:tester"]["checked_at"] = time.time() - 7200
     found["kaggle:other"] = {"error": "[Errno 111] Connection refused", "checked_at": None}
     saved.write_text(json.dumps(found))
-    output = cli(client, monkeypatch, "running", "gpu")
+    output = cli("running", "gpu", text=True)
     assert "[bold]sweep[/bold]" in output and "1 running: 1 GPU" in output
     assert "kaggle:other: last check failed: [Errno 111] Connection refused" in output
     assert "Accounts last checked up to 2h 00m ago" in output
-    assert "0 running" in cli(client, monkeypatch, "running", "cpu", "--account", "kaggle:tester")
+    assert "0 running" in cli("running", "cpu", "--account", "kaggle:tester", text=True)
 
 
 def test_discovery_saved_by_an_older_worker_still_loads(tmp_path):

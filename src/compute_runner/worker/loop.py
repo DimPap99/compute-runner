@@ -25,6 +25,7 @@ from .downloads import DownloadScheduler
 from .polling import Poller
 from .preparation import Preparer
 from .retention import Retention
+from .state_files import WorkerFiles
 from .submission import Submitter
 
 logger = logging.getLogger(__name__)
@@ -35,11 +36,12 @@ class Worker:
 
     def __init__(self, config: Config, provider, store=None, *, continue_lost=None):
         """provider maps an account ID to its Provider; continue_lost continues a job, by ID, whose
-        run was lost, when auto_continue is on (see Client.continue_lost)."""
+        run was lost, when auto_continue is on (see Reruns.continue_lost)."""
         self.config = config
         self.store = store or Store(config.state_dir)
+        self.files = WorkerFiles(self.store.root)
         self.stop_event = threading.Event()
-        context = WorkerContext(config, provider, self.store, UsageHistory(self.store))
+        context = WorkerContext(config, provider, self.store, UsageHistory(self.store), self.files)
         self.discoverer = Discoverer(context)
         datasets = DatasetAccess(context)
         self.poller = Poller(context, self.discoverer)
@@ -64,14 +66,14 @@ class Worker:
 
         Like a cycle of run(), it ends with one heartbeat; here it says the worker stopped.
         """
-        with self.store.worker_lock():
+        with self.files.worker_lock():
             try:
                 self._tick()
             finally:
-                self.store.heartbeat(state="stopped", mode="once")
+                self.files.heartbeat(state="stopped", mode="once")
 
     def run(self):
-        with self.store.worker_lock(), self._stop_on_signals():
+        with self.files.worker_lock(), self._stop_on_signals():
             try:
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kgr-download") as pool:
                     self.downloads.pool = pool
@@ -80,16 +82,16 @@ class Worker:
                         self.stop_event.wait(self.config.poll_seconds)
             finally:
                 self.downloads.pool = None
-                self.store.heartbeat(state="stopped")
+                self.files.heartbeat(state="stopped")
 
     def _cycle(self):
         try:
             self._tick()
         except Exception:
             logger.exception("Worker cycle failed; saved work will be retried")
-            self.store.heartbeat(state="running", error="Worker cycle failed; see service logs")
+            self.files.heartbeat(state="running", error="Worker cycle failed; see service logs")
         else:
-            self.store.heartbeat(state="running", stage="idle")
+            self.files.heartbeat(state="running", stage="idle")
 
     @contextlib.contextmanager
     def _stop_on_signals(self):
@@ -113,7 +115,7 @@ class Worker:
         now = time.time()
         due = [job for job in self.store.list(ACTIVE) if job.outstanding and job.next_action_at <= now]
         if due:
-            self.store.heartbeat(state="running", stage="monitoring")
+            self.files.heartbeat(state="running", stage="monitoring")
         for job in due:
             self.poller.poll(job)
         pending = self.store.list(PENDING)

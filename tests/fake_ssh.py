@@ -8,7 +8,6 @@ Imported by the tests that need them, as real_ssh.py is; the fixtures are found 
 the names a test module binds them to.
 """
 
-import json
 import os
 import shutil
 import subprocess
@@ -18,17 +17,14 @@ from types import SimpleNamespace
 
 import paramiko
 import pytest
-from typer.testing import CliRunner
 
-from compute_runner import Account, Client, Config, account_export
-from compute_runner.cli import app
+from compute_runner import Account, Client, account_export
 from compute_runner.models import SshSettings
-from compute_runner.providers.ssh import SshConnection, SshProvider, known_hosts_path
+from compute_runner.providers.ssh import RemoteHelper, SshProvider
+from compute_runner.providers.ssh_connection import SshConnection, known_hosts_path
 
-from conftest import FakeProvider, due
+from conftest import FakeProvider, due, make_config
 
-# Download states after which a job's outputs are settled.
-DONE = {"complete", "error", "disabled"}
 # A passphrase for account exports, and the answer to its prompt and confirmation.
 PASSPHRASE = "correct horse battery"
 TWICE = f"{PASSPHRASE}\n{PASSPHRASE}\n"
@@ -100,6 +96,7 @@ class LocalSsh(SshProvider):
         super().__init__(account, state_dir)
         self.home = home
         self.connection = LocalConnection(account, home)
+        self.helper = RemoteHelper(self.connection, account.ssh)
 
 
 def ssh_account(**changes):
@@ -108,16 +105,9 @@ def ssh_account(**changes):
 
 
 @pytest.fixture
-def lab(tmp_path, monkeypatch):
+def lab(tmp_path):
     """An SSH account whose machine is a folder here; kaggle:tester is also connected."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
-    config = Config(
-        accounts=[ssh_account(gpu_limit=2), Account(user="tester")],
-        state_dir=tmp_path / "state",
-        poll_seconds=1,
-        retry_seconds=1,
-        reconcile_seconds=1,
-    )
+    config = make_config(tmp_path, ssh_account(gpu_limit=2), "tester")
     (tmp_path / "home").mkdir()
     machine = LocalSsh(config.accounts[0], config.state_dir, tmp_path / "home")
     kaggle = FakeProvider(config.state_dir)
@@ -133,7 +123,7 @@ def settle(client, *job_ids, seconds=60):
     while time.monotonic() < deadline:
         client.worker().tick()
         jobs = [client.get(job_id) for job_id in job_ids]
-        if all(job.state == "blocked" or job.terminal and job.download_state in DONE for job in jobs):
+        if all(job.settled() for job in jobs):
             return jobs
         for job_id in job_ids:
             due(client, job_id)
@@ -165,14 +155,6 @@ def computer(tmp_path, monkeypatch):
         return root
 
     return use
-
-
-def run(*args, input=None):
-    """The JSON answer of a compute-runner command."""
-    result = CliRunner().invoke(app, ["--json", *args], input=input)
-    if result.exception and not isinstance(result.exception, SystemExit):
-        raise result.exception
-    return json.loads(result.output.splitlines()[-1])
 
 
 def trust(path, name, key):

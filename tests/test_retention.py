@@ -7,17 +7,12 @@ import time
 
 import pytest
 
+from compute_runner.files import atomic_write
 from compute_runner.models import Attempt
 from compute_runner.providers import Artifact
-from compute_runner.store import Store, atomic_write
+from compute_runner.store import Store
 
-from conftest import due, workload_job
-
-
-def finished_long_ago(client, job_id):
-    client.store.update(
-        job_id, state="succeeded", finished_at=time.time() - 30 * 86400, download_state="complete"
-    )
+from conftest import due, finished_long_ago, workload_job
 
 
 def test_opening_an_older_queue_slims_its_records_and_events_once(setup, tmp_path):

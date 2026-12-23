@@ -147,7 +147,6 @@ def test_d6_pinned_jobs_are_never_placed(two_accounts, monkeypatch):
 @pytest.mark.parametrize("setting", ["preference", "estimate"])
 def test_d6_jobs_without_estimates_take_the_earliest_free_slot(tmp_path, monkeypatch, setting):
     # Home is full; of the two free accounts, preference order lists zeta before alpha.
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     config = make_config(tmp_path, "tester", "zeta", "alpha", placement=setting, failover="auto")
     config.accounts[0].cpu_limit = 1
     providers = {account.id: FakeProvider(config.state_dir, account.user) for account in config.accounts}
@@ -218,7 +217,7 @@ def test_d6_naming_an_account_pins_a_job_and_its_reruns(two_accounts):
 
 
 @pytest.fixture
-def three_accounts(tmp_path, monkeypatch):
+def three_accounts(tmp_path):
     """kaggle:tester and kaggle:other with two earlier runs of train on tester, and kaggle:refuses,
     whose check refuses every workload; the worker's last discovery found every account free."""
 
@@ -226,7 +225,6 @@ def three_accounts(tmp_path, monkeypatch):
         def check(self, spec):
             raise ValueError("This account runs nothing")
 
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     config = make_config(tmp_path, "tester", "other", "refuses")
     providers = {
         HOME: FakeProvider(config.state_dir),
@@ -262,15 +260,9 @@ def test_d7_estimate_lists_every_eligible_account_with_its_category(three_accoun
     assert all(entry["run"] is None and entry["note"].startswith("No estimate") for entry in unseen)
 
 
-def test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates(three_accounts, monkeypatch):
+def test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates(three_accounts, cli):
     client, spec = three_accounts
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
-    runner = CliRunner()
-
-    def command(*args):
-        result = runner.invoke(app, list(args))
-        assert result.exit_code == 0, (result.output, result.exception)
-        return json.loads(result.stdout)
+    cli.use(client)
 
     def figures(entries):
         """Each account's estimate without start and finish, which name the minute of the request."""
@@ -280,12 +272,12 @@ def test_d7_a_dry_run_and_a_queued_job_get_the_same_estimates(three_accounts, mo
     expected = figures(client.agent().estimate([spec])["jobs"][0]["accounts"])
     assert [entry["run"]["seconds"] for entry in expected] == [sum(HISTORY) / 2] * 2
     workload = [str(spec.source), "--name", "train"]
-    preview = command("agent", "submit", *workload, "--request-key", "k", "--dry-run")
+    preview = cli("agent", "submit", *workload, "--request-key", "k", "--dry-run")
     assert figures(preview["estimates"][0]["accounts"]) == expected and client.list() == []
-    assert figures(command("--json", "submit", *workload, "--dry-run")[0]["estimates"]) == expected
-    assert figures(command("agent", "estimate", *workload)["jobs"][0]["accounts"]) == expected
+    assert figures(cli("--json", "submit", *workload, "--dry-run")[0]["estimates"]) == expected
+    assert figures(cli("agent", "estimate", *workload)["jobs"][0]["accounts"]) == expected
     job = client.submit(spec)
-    by_id = command("agent", "estimate", job.id[:8])
+    by_id = cli("agent", "estimate", job.id[:8])
     assert by_id["job_id"] == job.id and figures(by_id["jobs"][0]["accounts"]) == expected
 
 
@@ -317,13 +309,9 @@ def test_d7_summaries_show_the_expected_run_and_a_launched_jobs_finish(setup):
     assert launched["state"] == "remote_queued" and launched["estimate"]["finish"]
 
 
-def test_init_saves_the_placement_setting(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_init_saves_the_placement_setting(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-    result = runner.invoke(app, ["--json", "init", "--placement", "estimate"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["placement"] == "estimate"
+    assert cli("--json", "init", "--placement", "estimate")["placement"] == "estimate"
     assert json.loads((tmp_path / "config/config.json").read_text())["placement"] == "estimate"
-    result = runner.invoke(app, ["init", "--placement", "sometimes"])
+    result = CliRunner().invoke(app, ["init", "--placement", "sometimes"])
     assert isinstance(result.exception, ValueError) and "placement" in str(result.exception)

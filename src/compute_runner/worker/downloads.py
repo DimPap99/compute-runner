@@ -9,10 +9,9 @@ from collections.abc import Callable
 from ..logcache import downloaded_log
 from ..models import COLLECTED, JobRecord
 from ..providers import safe_message
-from ..results import JobOutputs
-from ..security import redacted_env_record
-from ..store import atomic_json
+from ..results import JobOutputs, record_provenance
 from .context import Component
+from .state_files import WorkerFiles
 
 logger = logging.getLogger(__name__)
 
@@ -25,18 +24,14 @@ def collect_outputs(store, provider, job_id, *, strict=False):
     job = store.get(job_id)
     if not job.remote_ref or not job.terminal:
         raise ValueError("Outputs may be collected after a submitted run terminates")
-    with store.download_claim(job_id) as claimed:
+    with WorkerFiles(store.root).download_claim(job_id) as claimed:
         if not claimed:
             return store.get(job_id)
         try:
             store.update(job_id, download_state="downloading", download_error=None)
             provider(job.attempts[-1].account).download(job.remote_ref, JobOutputs(store, job, strict=strict))
             updated = store.update(job_id, download_state="complete", download_error=None)
-            if job.run is None:
-                # Run folders get job.json from the worker instead.
-                atomic_json(
-                    job.result_dir / "provenance.json", redacted_env_record(updated.model_dump(mode="json"))
-                )
+            record_provenance(updated)
         except Exception as error:
             store.update(
                 job_id,

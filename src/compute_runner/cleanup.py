@@ -25,6 +25,7 @@ from .models import ACTIVE, COLLECTED, JobRecord
 from .providers import Artifact, safe_message, short
 from .runtime import tree_size
 
+DAY = 86400
 RECLAIMABLE, KEPT, UNKNOWN = "reclaimable", "kept", "unknown"
 # State directory folders a cleanup looks in, and what their entries are.
 LOCAL_KINDS = {"bundles": "snapshot", "uploads": "upload", "jobs": "staging", "logs": "log"}
@@ -96,7 +97,7 @@ class Cleanup:
         self.client = client
         self.state_dir = client.config.state_dir
         self.older_than_days = older_than_days
-        self.cutoff = time.time() - older_than_days * 86400
+        self.cutoff = time.time() - older_than_days * DAY
         self.include_snapshots = include_snapshots
         config = client.config
         self.accounts = (
@@ -331,7 +332,7 @@ class Cleanup:
                 verdict: _total([i for i in items if i.verdict == verdict])
                 for verdict in (RECLAIMABLE, KEPT, UNKNOWN)
             },
-            by_location=_by(items, "location"),
+            by_location=_by_location(reclaimable),
             items=[item.to_json() for item in shown],
             more=len(reclaimable) - len(shown),
         )
@@ -344,10 +345,9 @@ def _total(items: list[Item]) -> dict:
     return dict(count=len(items), bytes=sum(item.bytes or 0 for item in items))
 
 
-def _by(items: list[Item], key: str) -> dict:
-    """Reclaimable totals per location (or kind)."""
+def _by_location(items: list[Item]) -> dict:
+    """Totals of items per location."""
     groups: dict[str, list[Item]] = {}
     for item in items:
-        if item.verdict == RECLAIMABLE:
-            groups.setdefault(getattr(item, key), []).append(item)
-    return {name: _total(group) for name, group in groups.items()}
+        groups.setdefault(item.location, []).append(item)
+    return {location: _total(group) for location, group in groups.items()}

@@ -9,17 +9,17 @@ free slot can still hold a particular job back, for the machine's memory or GPU 
 
 from __future__ import annotations
 
-import json
 import time
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..files import atomic_json
 from ..models import Config, JobRecord, Pool
 from ..providers import Inventory, safe_message
-from ..providers.base import GpuUse, busy_gpus, other_processes
-from ..store import atomic_json
+from ..providers.base import GpuUse, busy_gpus, from_known_keys, other_processes
+from ..runtime import read_json
 from .context import Component
 
 if TYPE_CHECKING:
@@ -46,26 +46,20 @@ def gib(size: float) -> str:
 
 
 @dataclass
-class Discovery:
-    """What the worker last learned about one account's remote capacity (see providers.Inventory)."""
+class Discovery(Inventory):
+    """What the worker last learned about one account's remote capacity: its last Inventory, when it
+    was read, and why the latest reading failed, with when to try again."""
 
-    runs: dict = field(default_factory=dict)
     checked_at: float | None = None
     error: str | None = None
     retry_at: float = 0
-    gpu_seconds: float | None = None
-    gpu_refresh_at: float | None = None
-    devices: list = field(default_factory=list)
-    memory_available: int | None = None
-    gpus: list[GpuUse] = field(default_factory=list)
 
     @classmethod
     def from_json(cls, value) -> Discovery:
         """A saved discovery; fields it lacks, as older workers saved them, take their defaults."""
         if not isinstance(value, dict):
             return cls()
-        names = {item.name for item in fields(cls)}
-        found = cls(**{name: item for name, item in value.items() if name in names})
+        found = from_known_keys(cls, value)
         found.gpus = [GpuUse.from_json(gpu) for gpu in found.gpus]
         return found
 
@@ -80,9 +74,8 @@ class Discovery:
         return self.gpu_seconds is not None and self.gpu_seconds <= 0
 
     def record(self, found: Inventory, now: float) -> None:
-        self.runs, self.gpu_seconds = found.runs, found.gpu_seconds
-        self.gpu_refresh_at, self.devices = found.gpu_refresh_at, found.devices
-        self.memory_available, self.gpus = found.memory_available, found.gpus
+        for item in fields(Inventory):
+            setattr(self, item.name, getattr(found, item.name))
         self.checked_at, self.error = now, None
 
     def age(self, now: float) -> int | None:
@@ -120,10 +113,7 @@ class DiscoveryFile:
         self.path = state_dir / DISCOVERY
 
     def load(self) -> dict[str, Discovery]:
-        try:
-            saved = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        saved = read_json(self.path)
         return (
             {account: Discovery.from_json(value) for account, value in saved.items()}
             if isinstance(saved, dict)

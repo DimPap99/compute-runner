@@ -28,7 +28,8 @@ from compute_runner.cli import app
 from compute_runner.credentials import account_secrets, credentials_path, login_secrets
 from compute_runner.models import SshSettings, input_reference
 from compute_runner.providers import Artifact, RemoteError, ssh_remote
-from compute_runner.providers.ssh import HELPER, SshConnection, SshProvider
+from compute_runner.providers.ssh import HELPER, SshProvider
+from compute_runner.providers.ssh_connection import SshConnection
 from compute_runner.runtime import __file__ as RUNTIME
 from compute_runner.runtime import mark_phase
 
@@ -333,17 +334,17 @@ def test_a_path_on_one_machine_is_not_readable_on_another(lab):
 def test_an_interrupted_submission_that_never_started_is_not_mistaken_for_a_run(lab):
     (lab.project / "t.py").write_text("print(1)\n")
     job = lab.client.submit(JobSpec(source=lab.project, entrypoint="t.py", internet=True))
-    call = lab.machine._call
+    call = lab.machine.helper.call
 
     def connection_lost_at_start(command, **arguments):
         if command == "start":
             raise RemoteError("connection lost")
         return call(command, **arguments)
 
-    lab.machine._call = connection_lost_at_start
+    lab.machine.helper.call = connection_lost_at_start
     lab.client.worker().tick()
     assert lab.client.get(job.id).attempts[-1].state == "uncertain"
-    lab.machine._call = call
+    lab.machine.helper.call = call
     ref = lab.client.get(job.id).remote_ref
     with pytest.raises(RemoteError) as error:
         lab.machine.status(ref)
@@ -428,18 +429,17 @@ def test_ssh_account_settings_and_references():
     assert input_reference("ssh:relative") is None and input_reference("kaggle:/abs") is None
 
 
-def test_account_add_saves_ssh_settings_and_its_secrets_apart(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_account_add_saves_ssh_settings_and_its_secrets_apart(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
     runner = CliRunner()
     password, key = tmp_path / "password", tmp_path / "key"
     password.write_text("secret\n")
     key.write_text("key")
     add = ["--json", "account", "add", "ssh", "lab", "--host", "10.0.0.5", "--login", "me"]
-    assert runner.invoke(app, [*add, "--password-file", str(password), "--gpu-limit", "1"]).exit_code == 0
+    cli(*add, "--password-file", password, "--gpu-limit", "1")
     assert account_secrets("ssh:lab") == {"password": "secret"}
     # Updating keeps other settings; a key replaces the saved password.
-    assert runner.invoke(app, ["--json", "account", "add", "ssh", "lab", "--key", str(key)]).exit_code == 0
+    cli("--json", "account", "add", "ssh", "lab", "--key", key)
     [account] = Client().config.accounts
     assert account.ssh.host == "10.0.0.5" and account.gpu_limit == 1
     assert account_secrets("ssh:lab") == {"key": str(key)}
@@ -522,7 +522,7 @@ def test_a_file_that_changes_while_downloaded_does_not_replace_the_saved_one(lab
         "import os\nfrom pathlib import Path\nPath(os.environ['KGR_OUTPUT_DIR'], 'm.pt').write_text('new')\n"
     )
     job = lab.client.submit(JobSpec(source=lab.project, entrypoint="w.py", internet=True))
-    call = lab.machine._call
+    call = lab.machine.helper.call
 
     def listed_before_a_change(command, **arguments):
         found = call(command, **arguments)
@@ -533,7 +533,7 @@ def test_a_file_that_changes_while_downloaded_does_not_replace_the_saved_one(lab
                 os.utime(Path(arguments["root"], item["name"]), ns=(later, later))
         return found
 
-    lab.machine._call = listed_before_a_change
+    lab.machine.helper.call = listed_before_a_change
     lab.client.worker().tick()
     for _ in range(100):
         job = lab.client.get(job.id)
@@ -544,7 +544,7 @@ def test_a_file_that_changes_while_downloaded_does_not_replace_the_saved_one(lab
         time.sleep(0.2)
     assert "changed while it was downloaded" in job.download_error
     assert not (job.result_dir / "outputs/m.pt").exists()
-    lab.machine._call = call
+    lab.machine.helper.call = call
     due(lab.client, job.id)
     lab.client.worker().tick()
     job = lab.client.get(job.id)
@@ -573,7 +573,7 @@ def test_commands_without_an_exit_status_or_with_passing_failures_are_transient(
             exec_command=lambda command, timeout: (None, Stream(code), Stream(code, b"boom"))
         )
         monkeypatch.setattr(SshConnection, "client", lambda self: client)
-        return SshConnection.run(lab.machine.connection, "true")
+        return SshConnection.run(lab.machine.connection, "true", timeout=600)
 
     with pytest.raises(RemoteError) as dropped:
         exits(-1)
@@ -582,7 +582,7 @@ def test_commands_without_an_exit_status_or_with_passing_failures_are_transient(
     for code, definitive in [(ssh_remote.TRANSIENT_EXIT, False), (1, True)]:
         lab.machine.connection.run = lambda command, timeout=600, code=code: (code, "", "OSError: disk full")
         with pytest.raises(RemoteError) as error:
-            lab.machine._call("info")
+            lab.machine.helper.call("info")
         assert error.value.definitive is definitive
 
 
@@ -597,11 +597,11 @@ def test_sftp_failures_of_the_helper_upload_are_remote_errors(lab, monkeypatch):
 
 def test_the_helper_is_checked_again_after_a_new_login(lab):
     # A new login may reach a machine that changed, such as a cloud VM created again.
-    helper = Path(lab.machine._helper_path())
+    helper = Path(lab.machine.helper.script())
     helper.unlink()
-    assert lab.machine._helper_path() == str(helper) and not helper.exists()  # Same login: no check.
+    assert lab.machine.helper.script() == str(helper) and not helper.exists()  # Same login: no check.
     lab.machine.connection.logins += 1
-    assert lab.machine._helper_path() == str(helper) and helper.exists()
+    assert lab.machine.helper.script() == str(helper) and helper.exists()
 
 
 @pytest.mark.parametrize("failing", ["__init__", "tick", "finish"])
@@ -701,9 +701,9 @@ def test_agent_accounts_tell_an_unlimited_gpu_quota_from_an_unchecked_one(lab):
     assert accounts["kaggle:tester"]["gpu_quota_limited"] is True
 
 
-def test_gpus_count_a_machines_slots_without_a_time_limit(lab, monkeypatch):
-    monkeypatch.setattr("compute_runner.cli.Client", lambda **_: lab.client)
-    result = json.loads(CliRunner().invoke(app, ["--json", "gpus", "--live"]).output)
+def test_gpus_count_a_machines_slots_without_a_time_limit(lab, cli):
+    cli.use(lab.client)
+    result = cli("--json", "gpus", "--live")
     machine = {account["id"]: account for account in result["accounts"]}["ssh:lab"]
     assert machine["gpu"] == {"used": 0, "limit": 2, "free": 2} and machine["gpu_quota_seconds"] is None
     totals = result["totals"]

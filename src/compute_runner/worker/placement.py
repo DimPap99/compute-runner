@@ -16,13 +16,13 @@ import heapq
 import math
 from collections.abc import Hashable
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum
 from functools import partial
 from typing import NamedTuple
 
 from ..estimates import Estimate, Estimator
 from ..models import ENDED, JobRecord, Pool
+from ..results import local_time
 from .capacity import POOLS, Capacity, Discovery
 from .context import Component
 from .datasets import DatasetAccess
@@ -30,25 +30,6 @@ from .datasets import DatasetAccess
 # Aging against starvation (Maheswaran99, printed p. 119): a job's completion time is divided by
 # ζ = 1 + age/σ, its age counted in mapping events, with the paper's σ.
 SIGMA = 10
-
-
-def clock(when: float) -> str | None:
-    """A local ISO time to the minute, or None for a time nothing estimates (infinity).
-
-    To the minute, so a reason that names it changes only when the expectation does.
-    """
-    if not math.isfinite(when):
-        return None
-    return datetime.fromtimestamp(round(when / 60) * 60).astimezone().isoformat(timespec="minutes")
-
-
-def accepts(provider, spec) -> bool:
-    """Whether the provider can run the spec, by its own check, which makes no remote call."""
-    try:
-        provider.check(spec)
-    except ValueError:
-        return False
-    return True
 
 
 class Assignment(NamedTuple):
@@ -165,13 +146,14 @@ class Placed:
     runs: int
 
     def waiting(self, pool: Pool) -> str:
-        when = clock(self.start)
+        when = local_time(self.start, minutes=True)
         free = f"expected free at {when}" if when else "no estimate says when one frees"
         return f"Waiting for a {pool.upper()} slot on {self.account}, where it should finish soonest; {free}"
 
     def moved(self, origin: str) -> str:
+        finish = local_time(self.finish, minutes=True)
         return (
-            f"Moved from {origin}: expected to finish at {clock(self.finish)} on {self.account}, "
+            f"Moved from {origin}: expected to finish at {finish} on {self.account}, "
             f"estimated from {self.runs} earlier runs"
         )
 
@@ -257,7 +239,7 @@ class Placement(Component):
         """
         if any(attempt.account == account and attempt.state in ENDED for attempt in job.attempts):
             return Copies.CANNOT_GO
-        if not accepts(self.provider(account), job.spec):
+        if not self.provider(account).accepts(job.spec):
             return Copies.CANNOT_GO
         missing = self.datasets.unreadable(job, account)
         if missing is None or not all(key.startswith("input:") for key in missing):

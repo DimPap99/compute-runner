@@ -6,16 +6,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from ..bundle import bundle_payload, plain_files, snapshot_bundle
+from ..bundle import bundle_payload, bundles_dir, plain_files, snapshot_bundle
 from ..models import JobRecord
-from ..providers import RemoteError
+from ..providers import RemoteError, adapter
 from .context import Component
-
-# How each provider's dataset references look, for errors that ask the user to check one.
-REFERENCE_FORMS = {
-    "kaggle": "OWNER/SLUG or OWNER/SLUG/VERSION",
-    "ssh": "MACHINE:/ABSOLUTE/PATH on that machine",
-}
 
 
 class DatasetAccess(Component):
@@ -81,7 +75,7 @@ class DatasetAccess(Component):
         if reader is None:
             raise RemoteError(
                 f"No connected account can find dataset {ref}. Check the reference "
-                f"({REFERENCE_FORMS.get(dataset_provider, 'as the provider names it')}) and that one "
+                f"({adapter(dataset_provider).reference_form}) and that one "
                 "of the accounts may read it; then submit the corrected workload, or retry this job "
                 "if only access changed",
                 "dataset",
@@ -133,13 +127,13 @@ class DatasetAccess(Component):
     def _copy(self, account: str, ref: str) -> dict:
         """Bundle a dataset version read through account, once, like a local input."""
         source = f"{self.config.account(account).provider}:{ref}"
-        bundles = self.config.state_dir / "bundles"
         saved = self.store.dataset_copy(source)
         if saved is None or not bundle_payload(self.config.state_dir, saved["digest"]).is_file():
             self.heartbeat(stage=f"copying dataset {ref}")
             with tempfile.TemporaryDirectory(prefix=".dataset-", dir=self.config.state_dir) as folder:
                 self.provider(account).fetch_dataset(ref, Path(folder))
                 files = plain_files(Path(folder), allow_bundle_manifest=True)
+                bundles = bundles_dir(self.config.state_dir)
                 # Copied as published: the owner's files are already on the provider, so not screened.
                 bundle = snapshot_bundle(Path(folder), files, bundles, screen=False)
             saved = dict(digest=bundle["digest"], bytes=bundle["bytes"])

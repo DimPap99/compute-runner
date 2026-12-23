@@ -1,7 +1,7 @@
 """Hard-link double count in cleanup (docs/measurements.md, "Data audit").
 
 Usage: python hl.py STATE_DIR, a state directory that does not exist yet. The run of 2026-12-22
-used scratchpad/s2.
+used scratchpad/s2. It measured HEAD a83f0a4.
 """
 
 import os

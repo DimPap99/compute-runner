@@ -1,6 +1,7 @@
 """Targeted equivalence samples (docs/measurements.md).
 
 Usage: python equivalence2.py OLD_SECURITY NEW_SECURITY, as for equivalence.py, whose module this imports.
+The run of 2026-12-22 compared the same two files as equivalence.py.
 """
 
 import random

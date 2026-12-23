@@ -15,19 +15,11 @@ import pytest
 
 from compute_runner import Client, JobSpec
 from compute_runner.bundle import bundle_manifest, bundle_payload
-from compute_runner.client import resume_required
+from compute_runner.reruns import resume_required
 from compute_runner.results import outputs_dir
 from compute_runner.workloads import load_specs, workload_specs
 
-from conftest import checkpoints, due, staged_launcher
-
-
-def finish(client, backend, state="COMPLETE"):
-    for job in client.list():
-        if job.remote_ref in backend.remote:
-            backend.remote[job.remote_ref] = dict(state=state, error=None)
-            due(client, job.id)
-    client.worker().tick()
+from conftest import checkpoints, finish, staged_launcher
 
 
 def test_run_folders_are_numbered_at_submission_beside_the_code(setup, tmp_path):

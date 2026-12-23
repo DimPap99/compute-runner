@@ -202,7 +202,7 @@ while page["has_more"]:
 cursor = page["cursor"]
 ```
 
-`AgentClient()` is also available from `compute_runner` and uses the default configuration.
+`AgentClient(client)`, also available from `compute_runner`, is the same interface over a `Client` you made.
 
 | Method | Result |
 | --- | --- |

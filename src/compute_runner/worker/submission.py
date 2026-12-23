@@ -10,6 +10,12 @@ from .context import Component
 
 # Rejections after which the job queues again for another launch.
 RETRYABLE = {"capacity", "quota", "rate_limit", "transient"}
+# After a rejection the next try waits retry_seconds, doubled for each earlier attempt up to this
+# many times, and at most BACKOFF_LIMIT_SECONDS.
+BACKOFF_DOUBLINGS = 3
+BACKOFF_LIMIT_SECONDS = 600
+# Why a job waits whose launch may have happened; polling finds out.
+UNCERTAIN = "Submission outcome uncertain; reconciling"
 
 
 class Submitter(Component):
@@ -61,15 +67,14 @@ class Submitter(Component):
         # transient: a definitive failure that says nothing about the launch, such as a lost upload.
         retryable = error.kind in RETRYABLE
         state = ("queued" if retryable else "blocked") if error.definitive else "submitting"
-        backoff = min(self.config.retry_seconds * 2 ** min(attempt.number - 1, 3), 600)
+        doublings = min(attempt.number - 1, BACKOFF_DOUBLINGS)
+        backoff = min(self.config.retry_seconds * 2**doublings, BACKOFF_LIMIT_SECONDS)
         self.store.update(
             job.id,
             state=state,
             attempts=job.attempts,
             error=safe_message(error),
-            wait_reason="Waiting to retry rejected submission"
-            if error.definitive
-            else "Submission outcome uncertain; reconciling",
+            wait_reason="Waiting to retry rejected submission" if error.definitive else UNCERTAIN,
             next_action_at=time.time() + backoff,
         )
         return not retryable
@@ -81,7 +86,7 @@ class Submitter(Component):
             job.id,
             attempts=job.attempts,
             error=safe_message(error),
-            wait_reason="Submission outcome uncertain; reconciling",
+            wait_reason=UNCERTAIN,
             next_action_at=time.time() + self.config.poll_seconds,
         )
 

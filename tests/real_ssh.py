@@ -25,9 +25,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-from compute_runner import Account, Client, Config
+from compute_runner import Account, Client
 from compute_runner.credentials import save_secrets
 from compute_runner.models import SshSettings
+
+from conftest import make_config
 
 ENGINES = ("docker", "podman")
 REMEDY = "join the docker group, or install rootless podman (the owner's decision, D-14)"
@@ -74,14 +76,7 @@ class Machines:
         )
         account = Account(provider="ssh", user="real", ssh=settings)
         save_secrets(account.id, {"key": str(self.key)})
-        config = Config(
-            accounts=[account],
-            state_dir=tmp_path / "state",
-            poll_seconds=1,
-            retry_seconds=1,
-            reconcile_seconds=1,
-        )
-        client = Client(config=config)
+        client = Client(config=make_config(tmp_path, account))
         client.provider(account.id).connection.trust_host()
         return client
 

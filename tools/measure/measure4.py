@@ -1,7 +1,8 @@
 """Size of agent status (docs/measurements.md, "Data audit").
 
 Usage: python measure4.py STATE_DIR, a state directory holding a copy of the queue. The run of
-2026-12-22 used scratchpad/state.
+2026-12-22 used scratchpad/state and measured HEAD a83f0a4. Status has been slimmer since 33447d0
+(schema 2), so today's code gives other sizes.
 """
 
 import json

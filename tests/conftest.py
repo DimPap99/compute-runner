@@ -5,12 +5,14 @@ import uuid
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from compute_runner import Account, Client, Config, JobSpec
+from compute_runner.cli import app
+from compute_runner.files import atomic_write
 from compute_runner.models import Attempt, JobRecord
 from compute_runner.providers import RemoteError
 from compute_runner.providers.kaggle import STATES, KaggleProvider
-from compute_runner.store import atomic_write
 
 
 class FakeProvider(KaggleProvider):
@@ -93,7 +95,7 @@ class FakeProvider(KaggleProvider):
                 atomic_write(target, text.encode())
                 sink.saved(name, target, hashlib.sha256(text.encode()).hexdigest())
 
-    def logs(self, ref, follow=False):
+    def _logs(self, ref, follow=False):
         yield "example log\n"
 
     def cancel(self, ref, job_id):
@@ -106,7 +108,7 @@ class FakeProvider(KaggleProvider):
         self.remote[ref] = dict(state="CANCEL_REQUESTED", error=None)
         return False
 
-    def live_log(self, ref):
+    def _live_log(self, ref):
         self.live_calls += 1
         return self.live_text
 
@@ -124,9 +126,10 @@ class Machine(FakeProvider):
         return self._inventory(self.active_runs(), memory_available=self.memory_available, gpus=self.gpus)
 
 
-def make_config(tmp_path, *users, **options):
+def make_config(tmp_path, *accounts, **options):
+    """A configuration of quick timers with these accounts: Account objects, or Kaggle usernames."""
     return Config(
-        accounts=[Account(user=user) for user in users],
+        accounts=[account if isinstance(account, Account) else Account(user=account) for account in accounts],
         state_dir=tmp_path / "state",
         poll_seconds=1,
         retry_seconds=1,
@@ -135,27 +138,57 @@ def make_config(tmp_path, *users, **options):
     )
 
 
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
+@pytest.fixture(autouse=True)
+def config_dir(tmp_path, monkeypatch):
+    """Every test's configuration and credentials files are in a folder of its own."""
     monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
-    config = make_config(tmp_path, "tester")
-    backend = FakeProvider(config.state_dir)
-    client = Client(config=config, providers={"kaggle:tester": backend})
+
+
+class Cli:
+    """compute-runner commands run in this process, on a terminal 200 columns wide."""
+
+    def __init__(self, monkeypatch):
+        self.monkeypatch = monkeypatch
+        monkeypatch.setenv("COLUMNS", "200")
+
+    def use(self, client):
+        """Run the commands on client instead of the one they would build."""
+        self.monkeypatch.setattr("compute_runner.cli.Client", lambda **_: client)
+
+    def __call__(self, *args, code=0, input=None, text=False):
+        """A command's JSON answer (its last line of output), or with text its whole output. A
+        failure other than an exit is raised, and the exit status must be code."""
+        result = CliRunner().invoke(app, [str(arg) for arg in args], input=input)
+        if result.exception and not isinstance(result.exception, SystemExit):
+            raise result.exception
+        assert result.exit_code == code, result.output
+        return result.output if text else json.loads(result.stdout.splitlines()[-1])
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    return Cli(monkeypatch)
+
+
+def _queue(tmp_path, *users):
+    """A client on Kaggle accounts of these users, each served by a FakeProvider, and a JobSpec of a
+    script: (client, each FakeProvider, spec)."""
+    config = make_config(tmp_path, *users)
+    backends = {f"kaggle:{user}": FakeProvider(config.state_dir, user) for user in users}
     script = tmp_path / "hello.py"
     script.write_text("print('hello')\n")
-    return client, backend, JobSpec(source=script)
+    return Client(config=config, providers=backends), *backends.values(), JobSpec(source=script)
 
 
 @pytest.fixture
-def two_accounts(tmp_path, monkeypatch):
+def setup(tmp_path):
+    return _queue(tmp_path, "tester")
+
+
+@pytest.fixture
+def two_accounts(tmp_path):
     """Accounts kaggle:tester (default) and kaggle:other; set config.failover per test."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
-    config = make_config(tmp_path, "tester", "other")
-    home, other = FakeProvider(config.state_dir), FakeProvider(config.state_dir, "other")
-    client = Client(config=config, providers={"kaggle:tester": home, "kaggle:other": other})
-    script = tmp_path / "hello.py"
-    script.write_text("print('hello')\n")
-    return client, home, other, JobSpec(source=script)
+    return _queue(tmp_path, "tester", "other")
 
 
 def staged_launcher(backend, job):
@@ -166,6 +199,20 @@ def staged_launcher(backend, job):
 
 def due(client, job_id):
     client.store.update(job_id, next_action_at=0, download_retry_at=0)
+
+
+def finish(client, backend, state="COMPLETE", error=None):
+    """End every run the backend holds in Kaggle's raw state, and let the worker see it."""
+    for job in client.list():
+        if job.remote_ref in backend.remote:
+            backend.remote[job.remote_ref] = dict(state=state, error=error)
+            due(client, job.id)
+    client.worker().tick()
+
+
+def finished_long_ago(client, job_id, days=30, downloads="complete"):
+    old = time.time() - days * 86400
+    client.store.update(job_id, state="succeeded", finished_at=old, download_state=downloads)
 
 
 def workload_job(account, *, name="train", params=None, source="src", size=1, gpu=False, **record):

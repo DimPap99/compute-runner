@@ -1,4 +1,7 @@
-"""Secret screen share (docs/measurements.md, "Data audit"). Usage: python bench2.py"""
+"""Secret screen share (docs/measurements.md, "Data audit"). Usage: python bench2.py
+
+It measured HEAD a83f0a4.
+"""
 
 import os
 import time

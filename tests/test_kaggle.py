@@ -10,13 +10,15 @@ import pytest
 import requests
 
 from compute_runner import Account
-from compute_runner import store as store_module
+from compute_runner import files as files_module
+from compute_runner.files import atomic_write
 from compute_runner.providers import RemoteError, remote_error, safe_message
 from compute_runner.providers.downloads import download_outputs
 from compute_runner.providers.kaggle import KaggleProvider, render_log
 from compute_runner.results import OutputSink
 from compute_runner.security import redact_secrets
-from compute_runner.store import atomic_write
+
+from conftest import FakeProvider
 
 
 class Response:
@@ -48,6 +50,33 @@ class Response:
 
 def page(*names, log="log content"):
     return Obj(files=[Obj(file_name=n, url="https://example.test/" + n) for n in names], log=log)
+
+
+def kaggle(tmp_path, owner="tester", **api):
+    """A Kaggle adapter of owner whose API client has api's calls."""
+    backend = KaggleProvider(Account(user=owner), tmp_path)
+    backend._api = Obj(**api)
+    return backend
+
+
+def saved_bundle(state_dir, digest):
+    """A bundle's archive, saved as a snapshot saves it."""
+    archive = state_dir / "bundles" / digest / "payload.zip"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"example")
+    return archive
+
+
+def http_error(code, message):
+    """What Kaggle's client raises for an HTTP status code."""
+    response = requests.Response()
+    response.status_code = code
+    response._content = b"{}"
+    return requests.HTTPError(message, response=response)
+
+
+def not_found(*args, **kwargs):
+    raise http_error(404, "Not found")
 
 
 def test_download_pages_filters_and_verified_reuse(tmp_path):
@@ -173,15 +202,26 @@ def test_downloaded_log_redacts_credentials(tmp_path):
     assert token not in saved and "[redacted]" in saved
 
 
+def test_logs_leave_every_provider_redacted(tmp_path):
+    # Provider.logs and live_log redact what an adapter's _logs and _live_log read.
+    token = "KGAT_" + "a" * 24
+    backend = FakeProvider(tmp_path)
+    backend.live_text = f"step 1 {token}\n"
+    backend._logs = lambda ref, follow=False: iter([f"failed with {token}"])
+    assert token not in backend.live_log("tester/k") and "[redacted]" in backend.live_log("tester/k")
+    for follow in (False, True):
+        assert token not in "".join(backend.logs("tester/k", follow=follow))
+
+
 def test_low_disk_warning_is_emitted_once_per_filesystem(tmp_path, monkeypatch, caplog):
     gib = 1024**3
     free = 64 * 1024**2
     monkeypatch.setattr(
-        store_module.shutil,
+        files_module.shutil,
         "disk_usage",
         lambda path: Obj(total=gib, used=gib - free, free=free),
     )
-    store_module._LOW_DISK_DEVICES.clear()
+    files_module._LOW_DISK_DEVICES.clear()
     caplog.set_level("WARNING", logger="compute_runner.store")
     try:
         atomic_write(tmp_path / "one", b"one", check_space=True, expected_bytes=3)
@@ -189,13 +229,13 @@ def test_low_disk_warning_is_emitted_once_per_filesystem(tmp_path, monkeypatch, 
         warnings = [record for record in caplog.records if "Low disk space" in record.message]
         assert len(warnings) == 1 and "6.2% free" in warnings[0].message
     finally:
-        store_module._LOW_DISK_DEVICES.clear()
+        files_module._LOW_DISK_DEVICES.clear()
 
 
 def test_known_download_that_cannot_fit_is_rejected_before_writing(tmp_path, monkeypatch):
-    headroom = store_module.DISK_WRITE_HEADROOM
+    headroom = files_module.DISK_WRITE_HEADROOM
     monkeypatch.setattr(
-        store_module.shutil,
+        files_module.shutil,
         "disk_usage",
         lambda path: Obj(total=1024**3, used=1024**3 - headroom, free=headroom),
     )
@@ -206,9 +246,9 @@ def test_known_download_that_cannot_fit_is_rejected_before_writing(tmp_path, mon
 
 
 def test_unknown_download_size_is_checked_while_streaming(tmp_path, monkeypatch):
-    free = store_module.DISK_WRITE_HEADROOM + 2
+    free = files_module.DISK_WRITE_HEADROOM + 2
     monkeypatch.setattr(
-        store_module.shutil,
+        files_module.shutil,
         "disk_usage",
         lambda path: Obj(total=1024**3, used=1024**3 - free, free=free),
     )
@@ -224,9 +264,9 @@ def test_unknown_download_size_is_checked_while_streaming(tmp_path, monkeypatch)
 
 
 def test_push_error_body_is_not_success(tmp_path):
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
-        kernels_push=lambda *a, **k: Obj(error="Maximum batch CPU session count of 5 reached", kernel_id=0)
+    backend = kaggle(
+        tmp_path,
+        kernels_push=lambda *a, **k: Obj(error="Maximum batch CPU session count of 5 reached", kernel_id=0),
     )
     with pytest.raises(RemoteError) as error:
         backend.push(tmp_path, timeout_seconds=60)
@@ -244,8 +284,8 @@ def test_server_failure_is_uncertain_for_mutations():
 def test_quota_accounts_for_reservations(tmp_path):
     from datetime import datetime, timedelta, timezone
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         quota_view=lambda: Obj(
             quota_refresh_time=datetime(2026, 1, 1),  # The SDK returns naive UTC.
             tpu_quota=None,
@@ -254,7 +294,7 @@ def test_quota_accounts_for_reservations(tmp_path):
                 time_reserved=timedelta(hours=3),
                 total_time_allowed=timedelta(hours=10),
             ),
-        )
+        ),
     )
     quota = backend.quota()
     assert quota["gpu"]["available_seconds"] == 5 * 3600
@@ -262,8 +302,8 @@ def test_quota_accounts_for_reservations(tmp_path):
 
 
 def test_push_normalizes_versioned_reference(tmp_path):
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         kernels_push=lambda *a, **k: Obj(
             error=None,
             kernel_id=1,
@@ -278,19 +318,14 @@ def test_push_normalizes_versioned_reference(tmp_path):
 
 def test_dataset_missing_403_reconciles_owned_inventory(tmp_path):
     digest = "a" * 64
-    archive = tmp_path / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    response = requests.Response()
-    response.status_code = 403
-    response._content = b"{}"
+    saved_bundle(tmp_path, digest)
 
     def missing(*args, **kwargs):
-        raise requests.HTTPError("Permission denied", response=response)
+        raise http_error(403, "Permission denied")
 
     creates = []
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         dataset_status=missing,
         dataset_list=lambda **kwargs: [],
         dataset_create_new=lambda *args, **kwargs: creates.append(kwargs) or Obj(error=None),
@@ -303,21 +338,17 @@ def test_dataset_missing_403_reconciles_owned_inventory(tmp_path):
 @pytest.mark.parametrize("final_status", ["ready", "processing"])
 def test_dataset_create_conflict_reconciles_exact_ref(tmp_path, first_code, final_status):
     digest = "d" * 64
-    archive = tmp_path / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    response = requests.Response()
-    response.status_code = first_code
+    saved_bundle(tmp_path, digest)
     calls = []
 
     def status(ref):
         calls.append(ref)
         if len(calls) == 1:
-            raise requests.HTTPError("Not yet visible", response=response)
+            raise http_error(first_code, "Not yet visible")
         return final_status
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         dataset_status=status,
         dataset_list=lambda **kwargs: [],
         dataset_create_new=lambda *args, **kwargs: Obj(
@@ -332,17 +363,13 @@ def test_dataset_create_conflict_reconciles_exact_ref(tmp_path, first_code, fina
 
 def test_dataset_create_conflict_with_invisible_ref_remains_retryable(tmp_path):
     digest = "e" * 64
-    archive = tmp_path / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    response = requests.Response()
-    response.status_code = 404
+    saved_bundle(tmp_path, digest)
 
     def status(ref):
-        raise requests.HTTPError("Not yet visible", response=response)
+        raise http_error(404, "Not yet visible")
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         dataset_status=status,
         dataset_create_new=lambda *args, **kwargs: Obj(error="Title already in use by a dataset"),
     )
@@ -354,21 +381,18 @@ def test_dataset_create_conflict_with_invisible_ref_remains_retryable(tmp_path):
 @pytest.mark.parametrize("code", [403, 404])
 def test_accepted_dataset_waits_for_visibility_without_reuploading(tmp_path, code):
     digest = "f" * 64
-    archive = tmp_path / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    response = requests.Response()
-    response.status_code = code
+    saved_bundle(tmp_path, digest)
     ready, creates = [False], []
 
     def status(ref):
         if ready[0]:
             return "ready"
-        raise requests.HTTPError("Not yet visible", response=response)
+        raise http_error(code, "Not yet visible")
 
     def backend(owner):
-        provider = KaggleProvider(Account(user=owner), tmp_path)
-        provider._api = Obj(
+        return kaggle(
+            tmp_path,
+            owner,
             dataset_status=status,
             dataset_list=lambda **kwargs: [],
             dataset_create_new=lambda *args, **kwargs: (
@@ -376,7 +400,6 @@ def test_accepted_dataset_waits_for_visibility_without_reuploading(tmp_path, cod
                 or Obj(status="Ok", error=None, url=f"https://www.kaggle.com/datasets/{owner}/data")
             ),
         )
-        return provider
 
     first, second = backend("tester"), backend("second")
     assert first.ensure_bundle({"digest": digest}) is None
@@ -392,15 +415,11 @@ def test_accepted_dataset_waits_for_visibility_without_reuploading(tmp_path, cod
 def test_bundle_uploads_hold_only_the_bundle_and_a_deleted_one_is_created_again(tmp_path):
     digest = "c" * 64
     ref = f"tester/kgr-b-{digest[:40]}"
-    archive = tmp_path / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    response = requests.Response()
-    response.status_code = 404
+    saved_bundle(tmp_path, digest)
     uploaded, deleted = [], []
 
     def missing(ref):
-        raise requests.HTTPError("Not yet visible", response=response)
+        raise http_error(404, "Not yet visible")
 
     def create(folder, **kwargs):
         uploaded.append(sorted(os.listdir(folder)))
@@ -420,9 +439,9 @@ def test_bundle_uploads_hold_only_the_bundle_and_a_deleted_one_is_created_again(
             return False
 
     def backend(owner):
-        provider = KaggleProvider(Account(user=owner), tmp_path)
-        provider._api = Obj(dataset_status=missing, dataset_create_new=create, build_kaggle_client=Client)
-        return provider
+        return kaggle(
+            tmp_path, owner, dataset_status=missing, dataset_create_new=create, build_kaggle_client=Client
+        )
 
     first, second = backend("tester"), backend("second")
     assert first.ensure_bundle({"digest": digest}) is None
@@ -442,50 +461,28 @@ def test_bundle_uploads_hold_only_the_bundle_and_a_deleted_one_is_created_again(
 def test_existing_dataset_403_waits_without_creating_another(tmp_path):
     # Seen live: a dataset created moments ago answers 403 while Kaggle processes it.
     digest = "b" * 64
-    response = requests.Response()
-    response.status_code = 403
-    response._content = b"{}"
 
     def forbidden(*args, **kwargs):
-        raise requests.HTTPError("Permission denied", response=response)
+        raise http_error(403, "Permission denied")
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
     # No dataset_create_new: creating would fail the test.
-    backend._api = Obj(
-        dataset_status=forbidden, dataset_list=lambda **k: [Obj(ref=f"tester/kgr-b-{digest[:40]}")]
+    backend = kaggle(
+        tmp_path, dataset_status=forbidden, dataset_list=lambda **k: [Obj(ref=f"tester/kgr-b-{digest[:40]}")]
     )
     assert backend.ensure_bundle({"digest": digest}) is None
 
 
 def test_dataset_inventory_failure_after_403_stays_retryable(tmp_path):
-    response = requests.Response()
-    response.status_code = 403
-    response._content = b"{}"
-
     def forbidden(*args, **kwargs):
-        raise requests.HTTPError("Permission denied", response=response)
+        raise http_error(403, "Permission denied")
 
     def offline(**kwargs):
         raise requests.ConnectionError("network down")
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(dataset_status=forbidden, dataset_list=offline)
+    backend = kaggle(tmp_path, dataset_status=forbidden, dataset_list=offline)
     with pytest.raises(RemoteError) as error:
         backend.ensure_bundle({"digest": "c" * 64})
     assert error.value.kind == "transient"
-
-
-def saved_bundle(state_dir, digest):
-    archive = state_dir / "bundles" / digest / "payload.zip"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"example")
-    return archive
-
-
-def not_found(*args, **kwargs):
-    response = requests.Response()
-    response.status_code = 404
-    raise requests.HTTPError("Not found", response=response)
 
 
 def test_d13_the_dataset_link_is_removed_once_kaggle_accepts_it(tmp_path):
@@ -506,8 +503,7 @@ def test_d13_the_dataset_link_is_removed_once_kaggle_accepts_it(tmp_path):
             raise answer
         return answer
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(dataset_status=not_found, dataset_create_new=create)
+    backend = kaggle(tmp_path, dataset_status=not_found, dataset_create_new=create)
     # Neither an interrupted nor a refused creation removes the link: a retry uploads it from the same path.
     for kind in ("transient", "storage"):
         with pytest.raises(RemoteError) as error:
@@ -535,11 +531,12 @@ def test_d13_kaggle_bundle_readiness_is_checked_once_per_account(tmp_path):
     deleting = Obj(datasets=Obj(dataset_api_client=Obj(delete_dataset=lambda request: Obj(error=""))))
 
     def backend(owner):
-        provider = KaggleProvider(Account(user=owner), tmp_path)
-        provider._api = Obj(
-            dataset_status=status, build_kaggle_client=lambda: contextlib.nullcontext(deleting)
+        return kaggle(
+            tmp_path,
+            owner,
+            dataset_status=status,
+            build_kaggle_client=lambda: contextlib.nullcontext(deleting),
         )
-        return provider
 
     first, second = backend("tester"), backend("second")
     for _ in range(3):
@@ -595,8 +592,8 @@ def test_persisted_log_events_are_readable():
     "ref", ["/code/tester/job", "https://www.kaggle.com/code/tester/job", "tester/job", "job"]
 )
 def test_live_save_response_reference_forms(tmp_path, ref):
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(
+    backend = kaggle(
+        tmp_path,
         kernels_push=lambda *a, **k: Obj(
             error=None, kernel_id=135, ref=ref, version_number=1, url="https://www.kaggle.com/code/tester/job"
         ),
@@ -656,8 +653,7 @@ def test_dataset_copies_keep_the_clients_url_banner_out_of_stdout(tmp_path, caps
         print(f"Dataset URL: https://www.kaggle.com/datasets/{ref}")
         (Path(path) / "rows.csv").write_text("x\n")
 
-    backend = KaggleProvider(Account(user="tester"), tmp_path)
-    backend._api = Obj(dataset_download_files=download)
+    backend = kaggle(tmp_path, dataset_download_files=download)
     backend.fetch_dataset("owner/data/1", tmp_path)
     assert (tmp_path / "rows.csv").is_file() and capsys.readouterr().out == ""
 

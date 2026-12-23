@@ -6,13 +6,13 @@ import json
 import fake_ssh
 import paramiko
 import pytest
-from fake_ssh import PASSPHRASE, TWICE, known_key, run, trust
+from fake_ssh import PASSPHRASE, TWICE, known_key, trust
 
 from compute_runner import Account, Client
 from compute_runner.credentials import account_secrets, credentials_path, imported_key_path
 from compute_runner.models import SshSettings
 from compute_runner.providers import RemoteError
-from compute_runner.providers.ssh import import_host_keys, known_hosts_path
+from compute_runner.providers.ssh_connection import import_host_keys, known_hosts_path
 from compute_runner.security import detected_secret
 
 # An SSH key file as it is, CRLF and all; the export carries its bytes unchanged.
@@ -22,21 +22,21 @@ computer = fake_ssh.computer  # The fixture, found by pytest under this name.
 
 
 @pytest.fixture
-def old_computer(computer, tmp_path):
+def old_computer(computer, tmp_path, cli):
     """Accounts with every kind of login, and an export of them in tmp_path/accounts.export."""
     root = computer("old")
     kaggle_json = tmp_path / "kaggle.json"
     kaggle_json.write_text(json.dumps({"username": "alice", "key": "a" * 32}))
-    run("account", "add", "kaggle", "alice", "--credentials", str(kaggle_json), "--gpu-limit", "2")
-    run("account", "add", "kaggle", "bob", "--enter-key", input="KGAT_typed_token\n")
-    run("account", "add", "kaggle", "carol")  # Kaggle's defaults, which stay on this computer.
+    cli("--json", "account", "add", "kaggle", "alice", "--credentials", str(kaggle_json), "--gpu-limit", "2")
+    cli("--json", "account", "add", "kaggle", "bob", "--enter-key", input="KGAT_typed_token\n")
+    cli("--json", "account", "add", "kaggle", "carol")  # Kaggle's defaults, which stay on this computer.
     key = root / "home/.ssh/id_lab"
     key.parent.mkdir(parents=True)
     key.write_bytes(KEY)
     lab = ["ssh", "lab", "--host", "lab.example", "--login", "me", "--workdir", "jobs", "--gpu-limit", "1"]
-    run("account", "add", *lab, "--key", str(key))
+    cli("--json", "account", "add", *lab, "--key", str(key))
     cpu = ["ssh", "cpu", "--host", "cpu.example", "--port", "2222", "--login", "me", "--enter-password"]
-    run("account", "add", *cpu, input="hunter2\n")
+    cli("--json", "account", "add", *cpu, input="hunter2\n")
     saved = json.loads(credentials_path().read_text())
     saved["ssh:lab"]["passphrase"] = "unlocks the key"
     credentials_path().write_text(json.dumps(saved))
@@ -45,14 +45,16 @@ def old_computer(computer, tmp_path):
     trust(known_hosts_path(), "lab.example", lab_key)
     trust(root / "home/.ssh/known_hosts", "[cpu.example]:2222", cpu_key)
     file = tmp_path / "accounts.export"
-    result = run("account", "export", str(file), input=TWICE)
+    result = cli("--json", "account", "export", str(file), input=TWICE)
     return result, file, lab_key, cpu_key
 
 
 IDS = ["kaggle:alice", "kaggle:bob", "kaggle:carol", "ssh:lab", "ssh:cpu"]
 
 
-def test_accounts_move_to_another_computer_with_their_secrets_and_host_keys(old_computer, computer, tmp_path):
+def test_accounts_move_to_another_computer_with_their_secrets_and_host_keys(
+    old_computer, computer, tmp_path, cli
+):
     exported, file, lab_key, cpu_key = old_computer
     assert exported["accounts"] == IDS and exported["file"] == str(file)
     assert exported["without_secrets"] == {"kaggle:carol": "Kaggle's default (~/.kaggle, KAGGLE_*)"}
@@ -65,7 +67,7 @@ def test_accounts_move_to_another_computer_with_their_secrets_and_host_keys(old_
     assert detected_secret(text) == "account export"
 
     new = computer("new")
-    imported = run("account", "import", str(file), input=PASSPHRASE + "\n")
+    imported = cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     assert imported["added"] == IDS and imported["updated"] == [] and imported["accounts"] == IDS
     assert imported["host_keys"] == {"ssh:lab": "saved", "ssh:cpu": "saved"}
     config = Client().config
@@ -86,21 +88,23 @@ def test_accounts_move_to_another_computer_with_their_secrets_and_host_keys(old_
     for path in (credentials_path(), new / "config/config.json"):
         assert str(tmp_path / "old") not in path.read_text()
     # Importing again changes nothing.
-    again = run("account", "import", str(file), input=PASSPHRASE + "\n")
+    again = cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     assert again["added"] == [] and again["updated"] == IDS
     assert again["host_keys"] == {"ssh:lab": "already known", "ssh:cpu": "already known"}
 
 
-def test_import_updates_accounts_already_here_and_keeps_what_the_export_lacks(old_computer, computer):
+def test_import_updates_accounts_already_here_and_keeps_what_the_export_lacks(old_computer, computer, cli):
     _, file, *_ = old_computer
     computer("new")
-    run("account", "add", "kaggle", "zed")
-    run("account", "add", "kaggle", "CAROL", "--enter-key", input="KGAT_carol_here\n")
-    run("account", "add", "ssh", "lab", "--host", "lab.example", "--login", "me", "--cpu-limit", "9")
+    cli("--json", "account", "add", "kaggle", "zed")
+    cli("--json", "account", "add", "kaggle", "CAROL", "--enter-key", input="KGAT_carol_here\n")
+    cli(
+        "--json", "account", "add", "ssh", "lab", "--host", "lab.example", "--login", "me", "--cpu-limit", "9"
+    )
     # This computer knows the machine by another key: it stays, and the import says why.
     other = paramiko.ECDSAKey.generate()
     trust(known_hosts_path(), "lab.example", other)
-    imported = run("account", "import", str(file), input=PASSPHRASE + "\n")
+    imported = cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     assert imported["updated"] == ["kaggle:CAROL", "ssh:lab"]
     assert imported["added"] == ["kaggle:alice", "kaggle:bob", "ssh:cpu"]
     # Accounts already here keep their place and ID; new ones follow in the export's order.
@@ -121,62 +125,61 @@ def test_import_updates_accounts_already_here_and_keeps_what_the_export_lacks(ol
     assert account_secrets("ssh:lab")["key"] == str(imported_key_path("ssh:lab"))
 
 
-def test_an_imported_key_is_deleted_with_the_secrets_that_name_it(old_computer, computer, tmp_path):
+def test_an_imported_key_is_deleted_with_the_secrets_that_name_it(old_computer, computer, tmp_path, cli):
     _, file, *_ = old_computer
     computer("new")
-    run("account", "import", str(file), input=PASSPHRASE + "\n")
+    cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     key = imported_key_path("ssh:lab")
     password = tmp_path / "password"
     password.write_text("swordfish\n")
-    run("account", "add", "ssh", "lab", "--password-file", str(password))
+    cli("--json", "account", "add", "ssh", "lab", "--password-file", str(password))
     assert not key.exists() and account_secrets("ssh:lab") == {"password": "swordfish"}
-    run("account", "import", str(file), input=PASSPHRASE + "\n")
+    cli("--json", "account", "import", str(file), input=PASSPHRASE + "\n")
     assert key.exists()
-    run("account", "remove", "ssh:lab")
+    cli("--json", "account", "remove", "ssh:lab")
     assert not key.exists() and account_secrets("ssh:lab") == {}
 
 
-def test_export_of_chosen_accounts_and_what_it_refuses(old_computer, tmp_path):
+def test_export_of_chosen_accounts_and_what_it_refuses(old_computer, tmp_path, cli):
     _, file, *_ = old_computer
     with pytest.raises(ValueError, match="already exists"):
-        run("account", "export", str(file), input=TWICE)
+        cli("--json", "account", "export", str(file), input=TWICE)
     chosen = tmp_path / "chosen.export"
-    result = run(
-        "account", "export", str(chosen), "--account", "KAGGLE:BOB", "--account", "ssh:cpu", input=TWICE
-    )
+    accounts = ["--account", "KAGGLE:BOB", "--account", "ssh:cpu"]
+    result = cli("--json", "account", "export", str(chosen), *accounts, input=TWICE)
     assert result["accounts"] == ["kaggle:bob", "ssh:cpu"] and "without_secrets" not in result
     with pytest.raises(ValueError, match="Unknown account kaggle:nobody"):
-        run("account", "export", str(tmp_path / "x"), "--account", "kaggle:nobody", input=TWICE)
+        cli("--json", "account", "export", str(tmp_path / "x"), "--account", "kaggle:nobody", input=TWICE)
     with pytest.raises(ValueError, match="at least 8 characters"):
-        run("account", "export", str(tmp_path / "short"), input="short\nshort\n")
+        cli("--json", "account", "export", str(tmp_path / "short"), input="short\nshort\n")
     assert not (tmp_path / "short").exists()
     # A key file that is gone fails the export before the passphrase is asked for.
     (tmp_path / "old/home/.ssh/id_lab").unlink()
     with pytest.raises(ValueError, match="Cannot read the credentials of ssh:lab"):
-        run("account", "export", str(tmp_path / "broken"))
+        cli("--json", "account", "export", str(tmp_path / "broken"))
     assert not (tmp_path / "broken").exists()
 
 
-def test_import_refuses_wrong_passphrases_damage_and_other_files(old_computer, computer, tmp_path):
+def test_import_refuses_wrong_passphrases_damage_and_other_files(old_computer, computer, tmp_path, cli):
     _, file, *_ = old_computer
     computer("new")
     with pytest.raises(ValueError, match="Wrong passphrase, or the export is damaged"):
-        run("account", "import", str(file), input="not the passphrase\n")
+        cli("--json", "account", "import", str(file), input="not the passphrase\n")
     envelope = json.loads(file.read_text())
     data = bytearray(base64.b64decode(envelope["data"]))
     data[-1] ^= 1
     damaged = tmp_path / "damaged.export"
     damaged.write_text(json.dumps(envelope | {"data": base64.b64encode(data).decode()}))
     with pytest.raises(ValueError, match="Wrong passphrase, or the export is damaged"):
-        run("account", "import", str(damaged), input=PASSPHRASE + "\n")
+        cli("--json", "account", "import", str(damaged), input=PASSPHRASE + "\n")
     newer = tmp_path / "newer.export"
     newer.write_text(json.dumps(envelope | {"version": 2}))
     with pytest.raises(ValueError, match="another version of compute-runner"):
-        run("account", "import", str(newer))
+        cli("--json", "account", "import", str(newer))
     for text in ["{}", "not json", '["compute-runner-accounts"]']:
         (tmp_path / "other").write_text(text)
         with pytest.raises(ValueError, match="is not an account export"):
-            run("account", "import", str(tmp_path / "other"))
+            cli("--json", "account", "import", str(tmp_path / "other"))
     assert Client().config.accounts == [] and not credentials_path().exists()
 
 

@@ -16,7 +16,7 @@ from fake_ssh import running, settle
 
 from compute_runner import JobSpec
 from compute_runner.bundle import bundle_payload, snapshot_bundle
-from compute_runner.providers import RemoteError, ssh
+from compute_runner.providers import RemoteError, ssh, ssh_connection
 from compute_runner.providers.ssh import CHUNK
 
 pytestmark = pytest.mark.real_ssh
@@ -53,7 +53,7 @@ def test_real_ssh_server(machines, tmp_path, monkeypatch):
 
 def test_d11_a_job_reaches_its_machine_through_a_jump_host(machines, tmp_path, monkeypatch):
     client = machines.client(tmp_path, monkeypatch, jump=True)  # Trusts both hosts' keys.
-    names = set(ssh.paramiko.HostKeys(str(ssh.known_hosts_path())).keys())
+    names = set(ssh_connection.paramiko.HostKeys(str(ssh_connection.known_hosts_path())).keys())
     assert names == {f"[127.0.0.1]:{machines.ports['jump']}", "machine"}
     spec = JobSpec(source=project(tmp_path, WRITES_OK), entrypoint="main.py", internet=True)
     [job] = settle(client, client.submit(spec).id, seconds=JOB_SECONDS)
@@ -115,8 +115,8 @@ def test_d11_an_upload_cut_off_over_real_sftp_resumes(machines, tmp_path, monkey
     monkeypatch.setattr(ssh, "bundle_payload", lambda state_dir, digest: Watched(local))
     with pytest.raises(RemoteError):
         provider.ensure_bundle({"digest": bundle["digest"]})
-    archive = f"{provider.workdir}/bundles/{bundle['digest']}/payload.zip"
-    left = provider._call("part", path=archive + ".part")["bytes"]
+    archive = f"{provider.helper.workdir}/bundles/{bundle['digest']}/payload.zip"
+    left = provider.helper.call("part", path=archive + ".part")["bytes"]
     assert 0 < left < local.stat().st_size
 
     dropping[0], opened[:] = False, []
@@ -124,7 +124,7 @@ def test_d11_an_upload_cut_off_over_real_sftp_resumes(machines, tmp_path, monkey
     # The archive's first bytes were hashed to check the part, then only the rest was read and sent.
     [upload] = [reads for reads in opened if reads.seeks]
     assert upload.seeks == [left] and upload.read_bytes == local.stat().st_size - left
-    assert provider._call("bundle_ready", target=archive.removesuffix("payload.zip") + "files")["ready"]
+    assert provider.helper.call("bundle_ready", target=archive.removesuffix("payload.zip") + "files")["ready"]
 
 
 def test_d11_runs_with_the_same_requirements_share_one_environment_on_a_real_machine(
@@ -147,7 +147,7 @@ def test_d11_runs_with_the_same_requirements_share_one_environment_on_a_real_mac
     assert [job.state for job in jobs] == ["succeeded", "succeeded"], [job.error for job in jobs]
     prefixes = {(job.result_dir / "outputs/prefix.txt").read_text() for job in jobs}
     [environment] = [item for item in client.provider("ssh:real").artifacts() if item.kind == "environment"]
-    assert prefixes == {f"{client.provider('ssh:real').workdir}/envs/{environment.name}"}
+    assert prefixes == {f"{client.provider('ssh:real').helper.workdir}/envs/{environment.name}"}
 
 
 def test_d10_a_run_whose_supervisor_is_killed_is_reported_lost(machines, tmp_path, monkeypatch):
@@ -158,7 +158,7 @@ def test_d10_a_run_whose_supervisor_is_killed_is_reported_lost(machines, tmp_pat
     )
     job = client.submit(JobSpec(source=project(tmp_path, code), entrypoint="main.py", internet=True))
     running(client, job.id, seconds=JOB_SECONDS)
-    run = f"{client.provider('ssh:real').workdir}/runs/{client.get(job.id).remote_ref}"
+    run = f"{client.provider('ssh:real').helper.workdir}/runs/{client.get(job.id).remote_ref}"
     deadline = time.monotonic() + JOB_SECONDS
     while (
         not inside(machines, f"test -e {run}/working/outputs/started && echo yes")

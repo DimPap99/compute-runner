@@ -1,4 +1,5 @@
-"""What every part of the worker shares: the configuration, the providers, the queue and its history."""
+"""What every part of the worker shares: the configuration, the providers, the queue, its history and
+the worker's files."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ from ..history import UsageHistory
 from ..models import Config
 from ..providers import Provider
 from ..store import Store
+from .state_files import WorkerFiles
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class WorkerContext:
     provider: Callable[[str], Provider]
     store: Store
     history: UsageHistory
+    files: WorkerFiles
 
 
 class Component:
@@ -32,4 +35,4 @@ class Component:
 
     def heartbeat(self, **stage):
         """Tell health probes what the worker is doing, such as stage="uploading"."""
-        self.store.heartbeat(state="running", **stage)
+        self.context.files.heartbeat(state="running", **stage)

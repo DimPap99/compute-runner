@@ -7,9 +7,9 @@ import re
 import time
 from pathlib import Path
 
+from .files import atomic_write
 from .models import JobRecord
 from .results import RUN_LOG
-from .store import atomic_write
 
 
 def copy_path(state_dir: Path, job_id: str) -> Path:

@@ -118,10 +118,9 @@ def gpu(index, *, free=GPU_TOTAL, foreign=0, ours=False) -> dict:
 
 
 @pytest.fixture
-def shared(tmp_path, monkeypatch):
+def shared(tmp_path):
     """kaggle:tester (home) and kaggle:other, whose discovery reads their machines (see Machine), and
     MIN_RUNS earlier runs of train on home that peaked at PEAK. Each client.worker() reads anew."""
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
     config = make_config(tmp_path, "tester", "other")
     home, other = Machine(config.state_dir), Machine(config.state_dir, "other")
     client = Client(config=config, providers={HOME: home, OTHER: other})
@@ -338,21 +337,17 @@ def test_d8_a_gpu_job_waits_for_a_free_gpu_with_its_peak_free(shared):
 # Settings ---------------------------------------------------------------------------------------
 
 
-def test_account_add_names_the_gpus_an_ssh_machine_may_use(tmp_path, monkeypatch):
-    monkeypatch.setenv("KGR_CONFIG_DIR", str(tmp_path / "config"))
+def test_account_add_names_the_gpus_an_ssh_machine_may_use(tmp_path, monkeypatch, cli):
     monkeypatch.setenv("KGR_STATE_DIR", str(tmp_path / "state"))
-    runner = CliRunner()
-
-    def add(*options):
-        return runner.invoke(app, ["--json", "account", "add", "ssh", "lab", *options])
+    add = ["--json", "account", "add", "ssh", "lab"]
 
     def saved():
         [account] = Client().config.accounts
         return account.ssh.gpus, account.gpu_limit, account.gpu_devices
 
-    assert add("--host", "10.0.0.5", "--login", "me", "--gpus", "0,2").exit_code == 0
+    cli(*add, "--host", "10.0.0.5", "--login", "me", "--gpus", "0,2")
     assert saved() == ([0, 2], 2, [0, 2])  # A slot for each GPU named.
-    assert add("--gpu-limit", "1").exit_code == 0
+    cli(*add, "--gpu-limit", "1")
     assert saved() == ([0, 2], 1, [0, 2])
     refused = [
         (("--gpu-limit", "3"), "gpus names only 2 GPUs"),
@@ -360,7 +355,7 @@ def test_account_add_names_the_gpus_an_ssh_machine_may_use(tmp_path, monkeypatch
         (("--gpus", "1,1"), "distinct GPU indexes"),
     ]
     for options, message in refused:
-        result = add(*options)
+        result = CliRunner().invoke(app, [*add, *options])
         assert result.exit_code != 0 and message in str(result.exception), options
-    assert add("--gpus", "none").exit_code == 0
+    cli(*add, "--gpus", "none")
     assert saved() == (None, 1, [0])  # The first gpu_limit GPUs again.

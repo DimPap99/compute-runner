@@ -13,7 +13,6 @@ import requests
 
 from ...credentials import credentials_path, login_secrets
 from ...models import Account, JobRecord, JobSpec
-from ...security import redact_secrets
 from .. import RemoteError, classify, http_code, paginate, remote_error
 from ..base import Artifact, Provider
 from ..downloads import download_outputs
@@ -39,6 +38,12 @@ RUNNING = {"queued", "running", "cancelling"}
 
 
 class KaggleProvider(Provider):
+    title = "Kaggle"
+    secret_fields = frozenset({"username", "key", "token"})
+    reference_form = "OWNER/SLUG or OWNER/SLUG/VERSION"
+    gpu_time_limited = True
+    default_login = "Kaggle's default (~/.kaggle, KAGGLE_*)"
+
     def __init__(self, account: Account, state_dir: Path, *, strict=False):
         super().__init__(account, state_dir, strict=strict)
         self.owner = account.user
@@ -241,8 +246,12 @@ class KaggleProvider(Provider):
         self._delete_notebook(ref)
         return True
 
+    def _is_launch_notebook(self, ref) -> bool:
+        """Whether ref names a launch notebook of this runner on this account (OWNER/kgr-*)."""
+        return ref.casefold().startswith(f"{self.owner}/kgr-".casefold())
+
     def _require_launch_notebook(self, ref, action):
-        if not ref.casefold().startswith(f"{self.owner}/kgr-".casefold()):
+        if not self._is_launch_notebook(ref):
             raise ValueError(f"Refusing to {action} {ref}: not a launch notebook of this runner")
 
     def _delete_notebook(self, ref):
@@ -275,22 +284,26 @@ class KaggleProvider(Provider):
         except Exception as error:
             raise remote_error(error) from error
 
-    def _recent_kernels(self):
-        """The account's notebooks run within ACTIVE_HORIZON, newest run first."""
-        cutoff = datetime.now(timezone.utc) - ACTIVE_HORIZON
+    def _notebooks(self, **query):
+        """The account's notebooks from Kaggle's listing, page by page; query adds its search or order."""
         pages = paginate(
             lambda token: self.api.kernels_list_with_response(
-                mine=True, page_size=100, page_token=token, sort_by="dateRun"
+                mine=True, page_size=100, page_token=token, **query
             )
         )
         for response in pages:
             for kernel in response.kernels or []:
                 # The listing can lead with empty placeholder entries dated 2010; they are not runs.
-                if kernel is None or not kernel.ref:
-                    continue
-                if kernel.last_run_time is not None and utc(kernel.last_run_time) < cutoff:
-                    return
-                yield kernel
+                if kernel is not None and kernel.ref:
+                    yield kernel
+
+    def _recent_kernels(self):
+        """The account's notebooks run within ACTIVE_HORIZON, newest run first."""
+        cutoff = datetime.now(timezone.utc) - ACTIVE_HORIZON
+        for kernel in self._notebooks(sort_by="dateRun"):
+            if kernel.last_run_time is not None and utc(kernel.last_run_time) < cutoff:
+                return
+            yield kernel
 
     def _holds_slot(self, ref):
         try:
@@ -313,12 +326,12 @@ class KaggleProvider(Provider):
 
     # Logs and outputs -------------------------------------------------------------------------
 
-    def logs(self, ref, *, follow=False):
+    def _logs(self, ref, *, follow=False):
         try:
             if follow:
                 yield from self._follow(ref)
             else:
-                yield redact_secrets(render_log(self.api.kernels_logs(ref)), strict=self.strict)
+                yield render_log(self.api.kernels_logs(ref))
         except Exception as error:
             raise remote_error(error) from error
 
@@ -333,7 +346,7 @@ class KaggleProvider(Provider):
                         continue
                     seen = index + 1
                     if event.get("data") is not None:
-                        yield redact_secrets(event["data"], strict=self.strict)
+                        yield event["data"]
                 return
             except requests.RequestException as error:
                 # A session that prints nothing for a while is quiet, not disconnected.
@@ -344,7 +357,7 @@ class KaggleProvider(Provider):
                     time.sleep(min(2**failures, 15))
         raise RemoteError("Log stream disconnected repeatedly; retry logs --follow or open the Kaggle URL")
 
-    def live_log(self, ref, *, idle_seconds=5, max_seconds=20):
+    def _live_log(self, ref, *, idle_seconds=5, max_seconds=20):
         """Bounded snapshot of a session's log, including one that is still running.
 
         Persisted logs appear only after a session ends. The stream endpoint replays the
@@ -371,7 +384,7 @@ class KaggleProvider(Provider):
             raise remote_error(error) from error
         finally:
             READ_TIMEOUT.reset(token)
-        return redact_secrets("".join(chunks), strict=self.strict)
+        return "".join(chunks)
 
     def output_pages(self, ref):
         from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
@@ -413,17 +426,8 @@ class KaggleProvider(Provider):
             raise remote_error(error) from error
 
     def _launch_notebooks(self):
-        pages = paginate(
-            lambda token: self.api.kernels_list_with_response(
-                mine=True, page_size=100, page_token=token, search="kgr-"
-            )
-        )
-        for response in pages:
-            for kernel in response.kernels or []:
-                if kernel is None or not (kernel.ref or "").casefold().startswith(
-                    f"{self.owner}/kgr-".casefold()
-                ):
-                    continue
+        for kernel in self._notebooks(search="kgr-"):
+            if self._is_launch_notebook(kernel.ref):
                 last_run = kernel.last_run_time
                 modified = utc(last_run).timestamp() if last_run else None
                 yield Artifact("notebook", kernel.ref, modified_at=modified, attempt=kernel.ref)

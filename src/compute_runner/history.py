@@ -1,7 +1,7 @@
 """What runs measured and what accounts hold, kept for estimates (D-4, D-5).
 
 The usage, machines and uploads tables of the queue database. They are created with the rest of
-its schema (Store._migrate), so one migration moves the whole queue to a version.
+its schema (schema.migrate), so one migration moves the whole queue to a version.
 """
 
 from __future__ import annotations
@@ -11,7 +11,8 @@ import time
 
 from .models import JobRecord
 from .runtime import json_digest
-from .store import Store, compact_json
+from .schema import compact_json
+from .store import Store
 
 # A usage summary's fields (see runtime.Usage) that its row keeps as JSON detail; the sample
 # series stays in the run folder.

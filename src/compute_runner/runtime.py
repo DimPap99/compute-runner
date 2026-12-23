@@ -118,6 +118,14 @@ def command_output(command, timeout=30):
     return found.stdout if found.returncode == 0 else None
 
 
+def read_json(path, default=None):
+    """A JSON file's value, or default when the file is missing or does not parse."""
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
 def _write_json(path, value, *, replace=True):
     """Write path atomically; with replace=False, only if it does not exist yet."""
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -510,7 +518,7 @@ def unpack_bundle(archive_path, digest, target):
             output = target / info.filename
             output.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info) as source, output.open("wb") as sink:
-                shutil.copyfileobj(source, sink, 1024 * 1024)
+                shutil.copyfileobj(source, sink, MIB)
     verify_files(target, records)
     return target
 

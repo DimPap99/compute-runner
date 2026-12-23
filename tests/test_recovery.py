@@ -129,7 +129,7 @@ def test_d10_auto_continue_resumes_only_resumable_jobs(setup):
     [first] = continuation_of(trained)
     assert first.spec.args == ["--resume", "required"]
     # Asked again, as after a worker restart, it replays the same continuation.
-    assert client.continue_lost(trained.id).id == first.id
+    assert client.reruns.continue_lost(trained.id).id == first.id
 
     # A continuation lost after saving a newer checkpoint continues from it...
     checkpoints(backend, step=20)
@@ -141,7 +141,7 @@ def test_d10_auto_continue_resumes_only_resumable_jobs(setup):
     lose(client, backend, second.id, started=True)
     assert continuation_of(second) == []
     with pytest.raises(ValueError, match="no checkpoint since"):
-        client.continue_lost(second.id)
+        client.reruns.continue_lost(second.id)
 
 
 def test_a_downloaded_usage_record_reaches_the_run_folder_and_the_queue_whatever_the_patterns(

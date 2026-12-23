@@ -36,10 +36,8 @@ print(finished.state, finished.download_state, finished.result_dir)
 | `logs(job_id, follow=False)` | Yield persisted logs of a finished run, a bounded snapshot of an unfinished one, or follow the remote log stream |
 | `download(job_id)` | Collect outputs from a submitted job whose execution has terminated |
 | `retry(job_id, request_key=None, account=None)` | Create a job from the original saved files and settings, on the original account unless one is given; on the same account it keeps the job's dataset copy permission |
-| `retry_batch(job_id, request_key=None, account=None)` | Create a retry and return its single-job batch |
 | `retry_jobs(job_ids, request_key=None, account=None)` | Rerun several jobs as one batch, or none when one of them cannot be rerun |
 | `continue_run(job_id, request_key=None, account=None)` | Continue a stopped resumable run from its verified checkpoint as the next run of its experiment |
-| `continue_batch(job_id, request_key=None, account=None)` | Create a continuation and return its single-job batch |
 | `move(job_id, account, transfer=False)` | Place a job that has not been submitted on another account; `transfer` allows copying datasets it cannot read |
 | `cancel(job_id)` | Cancel pending work locally, or ask the provider to stop a running job |
 | `cancel_many(job_ids)` | Cancel each job; returns `cancelled` and the `failed` ones with their errors |
